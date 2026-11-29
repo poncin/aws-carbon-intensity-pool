@@ -629,7 +629,7 @@ def _pull_unit(ce, tp, flt, ck: Checkpoint, key: str, folder: Path):
                 pages, token, restarted = 0, None, True
                 continue
             raise
-        pd.DataFrame(rows, columns=UNIT_COLS).to_csv(folder / f"p{pages:05d}.csv", index=False)
+        pd.DataFrame(rows, columns=UNIT_COLS).to_csv(folder / f"p{pages:05d}.csv.gz", index=False)
         pages, token = pages + 1, nxt
         ck.put(key, {"pages": pages, "token": token, "done": token is None})
         if token is None:
@@ -639,10 +639,45 @@ def _pull_unit(ce, tp, flt, ck: Checkpoint, key: str, folder: Path):
 TEXT_COLS = ["month", "account_id", "usage_type"]
 
 
+def _page_files(folder: Path) -> list:
+    """A query's saved pages in order, compressed (.csv.gz) or from an older version (.csv)."""
+    pages = {}
+    for f in folder.glob("p*.csv*"):
+        if f.name.endswith(".csv.gz"):
+            pages[f.name[:-7]] = f
+        elif f.name.endswith(".csv"):
+            pages.setdefault(f.name[:-4], f)
+    return [pages[k] for k in sorted(pages)]
+
+
+def compress_checkpoint(ck_dir: Path) -> None:
+    """Gzip the pages an older version saved as plain CSV: about a tenth of the space (CloudShell has 1 GB)."""
+    import gzip
+
+    plain = sorted((ck_dir / "services").glob("*/*/p*.csv")) if (ck_dir / "services").exists() else []
+    if not plain:
+        return
+    log.info("Compressing %d saved Cost Explorer pages to free space", len(plain))
+    before = after = 0
+    for i, f in enumerate(plain, 1):
+        gz = f.with_name(f.name + ".gz")
+        size = f.stat().st_size
+        if not gz.exists():
+            tmp = f.with_name(f.name + ".gz.tmp")
+            with open(f, "rb") as src, gzip.open(tmp, "wb", compresslevel=6) as dst:
+                shutil.copyfileobj(src, dst)
+            tmp.replace(gz)
+        before, after = before + size, after + gz.stat().st_size
+        f.unlink()
+        if i % 2000 == 0:
+            log.info("Compressed %d/%d pages", i, len(plain))
+    log.info("Saved pages compressed: %.0f MB -> %.0f MB", before / 1e6, after / 1e6)
+
+
 def _read_unit(folder: Path) -> pd.DataFrame:
     """A query's saved pages, text columns as categories: a fraction of the memory of Python strings."""
     frames = [pd.read_csv(f, dtype={c: "category" for c in TEXT_COLS} | {"quantity": float, "billed_usd": float})
-              for f in sorted(folder.glob("p*.csv"))]
+              for f in _page_files(folder)]
     if not frames:
         return pd.DataFrame({c: pd.Categorical([]) if c in TEXT_COLS else np.array([], float) for c in UNIT_COLS})
     return _concat_categorical(frames)
@@ -668,7 +703,7 @@ def _take(values, codes) -> pd.Categorical:
 
 def _unit_usage_types(folder: Path) -> set:
     """Usage types in a service's saved pages (the Region-split queries only repeat some of them)."""
-    return {u for f in sorted((folder / "all").glob("p*.csv"))
+    return {u for f in _page_files(folder / "all")
             for u in pd.read_csv(f, usecols=["usage_type"], dtype=str)["usage_type"].dropna()}
 
 
@@ -706,6 +741,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
     from botocore.exceptions import ClientError
 
     ck = Checkpoint(checkpoint_dir or Path(tempfile.mkdtemp()), {"start": start, "end": end}, fresh)
+    compress_checkpoint(ck.dir)
     ce = session.client("ce", region_name="us-east-1", config=_boto_config())
     s, e = _month_bounds(start, end)
     tp = {"Start": f"{s:%Y-%m-%d}", "End": f"{e:%Y-%m-%d}"}
@@ -811,9 +847,14 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
 
     out_cols = ["month", "account_id", "region", "service", "component", "bucket", "spend_usd", "price_basis",
                 "billed_without_list_usd"]
-    tmp_path = spend_path.with_suffix(".tmp") if spend_path else None
+    tmp_path = spend_path.with_name(spend_path.name + ".part") if spend_path else None
+    gz = "gzip" if spend_path and spend_path.name.endswith(".gz") else None
     if tmp_path:
-        pd.DataFrame(columns=out_cols).to_csv(tmp_path, index=False)
+        remove_data_file(spend_path.parent, "spend.csv")  # rebuilt below; frees its space first
+        for stale in (spend_path.parent / "spend.tmp", spend_path.parent / "spend.csv.part"):  # interrupted runs
+            if stale.exists():
+                stale.unlink()
+        pd.DataFrame(columns=out_cols).to_csv(tmp_path, index=False, compression=gz)
     outs, gap_parts, mixes, other_spend = [], [], {}, {}
     total = listed = billed_total = 0.0
     for name in services:
@@ -848,7 +889,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
         elif agg["bucket"].iat[0] == "Other":
             other_spend[svc] = other_spend.get(svc, 0.0) + float(agg["spend_usd"].sum())
         if tmp_path:
-            agg[out_cols].to_csv(tmp_path, mode="a", header=False, index=False)
+            agg[out_cols].to_csv(tmp_path, mode="a", header=False, index=False, compression=gz)
         else:
             outs.append(agg[out_cols])
     share = listed / total if total > 0 else 0.0
@@ -1051,10 +1092,28 @@ def read_csv_categories(path: Path, text: list, extra: dict | None = None, chunk
     return _concat_categorical(chunks)
 
 
+def data_file(data_dir: Path, name: str) -> Path:
+    """data/<name>, or its compressed version <name>.gz, which pull writes."""
+    gz = data_dir / f"{name}.gz"
+    return gz if gz.exists() else data_dir / name
+
+
+def remove_data_file(data_dir: Path, name: str) -> None:
+    """Remove both versions of a data file, before writing a new one."""
+    for f in (data_dir / name, data_dir / f"{name}.gz"):
+        if f.exists():
+            f.unlink()
+
+
+def write_data_file(df: pd.DataFrame, data_dir: Path, name: str) -> None:
+    remove_data_file(data_dir, name)
+    df.to_csv(data_dir / name, index=False)
+
+
 def load_csvs(data_dir: Path):
-    """carbon.csv and spend.csv, text columns as categories (spend.csv can run to millions of rows)."""
-    return (read_csv_categories(data_dir / "carbon.csv", CARBON_TEXT, {"model_version": str}),
-            read_csv_categories(data_dir / "spend.csv", SPEND_TEXT))
+    """carbon.csv and spend.csv (or .csv.gz), text columns as categories: spend can run to millions of rows."""
+    return (read_csv_categories(data_file(data_dir, "carbon.csv"), CARBON_TEXT, {"model_version": str}),
+            read_csv_categories(data_file(data_dir, "spend.csv"), SPEND_TEXT))
 
 
 def _cat(s: pd.Series, f=None) -> pd.Series:
@@ -2354,8 +2413,8 @@ def simulate(out_dir: Path, n_companies=1, n_accounts=500, n_months=12, seed=7, 
         spend, carbon = _sim_company(rng, k + 1, int(size), months, region_use, adoption, betas, noise)
         d = out_dir if n_companies == 1 else out_dir / cid
         d.mkdir(parents=True, exist_ok=True)
-        carbon.to_csv(d / "carbon.csv", index=False)
-        spend.to_csv(d / "spend.csv", index=False)
+        write_data_file(carbon, d, "carbon.csv")
+        write_data_file(spend, d, "spend.csv")
         truth["companies"][cid] = {"level": level, "beta": betas, "regions": sorted(region_use), "accounts": int(size)}
         log.info("Simulated %s: %d accounts, %d spend rows", cid, size, len(spend))
     (out_dir / "truth.json").write_text(json.dumps(truth, indent=2))
@@ -2397,7 +2456,7 @@ def main(argv=None):
 
     def fit_settings_args(sp):
         d = Settings()
-        sp.add_argument("--data", default="data", type=Path, help="folder holding carbon.csv and spend.csv")
+        sp.add_argument("--data", default="data", type=Path, help="folder holding carbon.csv and spend.csv(.gz)")
         sp.add_argument("--model-version", help="carbon model version to train on (default: latest)")
         sp.add_argument("--months", type=int, default=d.months, help="last N months used (0 = all)")
         sp.add_argument("--coverage", type=float, default=d.coverage, help="minimum share of Other spend for an own coefficient")
@@ -2464,16 +2523,16 @@ def main(argv=None):
         needs_aws = not args.skip_carbon or args.source == "ce" or args.engine == "athena"
         session = _session(args.profile) if needs_aws else None
         if not args.skip_carbon:
-            pull_carbon(session, args.start, args.end).to_csv(args.out / "carbon.csv", index=False)
+            write_data_file(pull_carbon(session, args.start, args.end), args.out, "carbon.csv")
         if args.source == "ce":
             pull_spend_ce(session, args.start, args.end, args.price_cache, args.out / "checkpoint", args.workers,
-                          args.fresh, args.out / "unpriced.csv", spend_path=args.out / "spend.csv")
+                          args.fresh, args.out / "unpriced.csv", spend_path=args.out / "spend.csv.gz")
         else:
             if not args.focus_table:
                 raise SystemExit("--focus-table is required with --source focus")
             athena = {"database": args.athena_database, "workgroup": args.athena_workgroup, "output": args.athena_output}
             spend = pull_spend_focus(args.focus_table, args.start, args.end, args.engine, args.focus_where, session, athena)
-            spend.to_csv(args.out / "spend.csv", index=False)
+            write_data_file(spend, args.out, "spend.csv")
         log.info("Wrote %s", args.out)
 
     elif args.cmd == "fit":

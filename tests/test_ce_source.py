@@ -263,7 +263,32 @@ def test_an_interrupted_pull_resumes_where_it_stopped(tmp_path):
     keys = ["month", "account_id", "region", "service", "component", "price_basis"]
     pd.testing.assert_frame_equal(written.sort_values(keys).reset_index(drop=True)[out.columns],
                                   out.sort_values(keys).reset_index(drop=True), check_dtype=False)
-    assert not path.with_suffix(".tmp").exists()
+    assert not path.with_name("spend.csv.part").exists()
+
+    # Pages saved by an older version as plain CSV are compressed, one of them half-way already
+    import gzip
+    pages = sorted((tmp_path / "ck" / "services").glob("*/*/p*.csv.gz"))
+    assert pages
+    for i, gz in enumerate(pages):
+        gz.with_name(gz.name[:-3]).write_bytes(gzip.decompress(gz.read_bytes()))
+        if i:
+            gz.unlink()
+    fifth = FakeSession()
+    fifth.stubs["ce"].activate()
+    fifth.stubs["pricing"].activate()
+    again = m.pull_spend_ce(fifth, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1)
+    pd.testing.assert_frame_equal(again, out)
+    assert not list((tmp_path / "ck").rglob("p*.csv")) and len(list((tmp_path / "ck").rglob("p*.csv.gz"))) == len(pages)
+
+
+def test_compressed_spend_is_read_and_replaces_the_plain_file(tmp_path):
+    m.simulate(tmp_path, n_accounts=20, n_months=6)
+    carbon, spend = m.load_csvs(tmp_path)
+    spend.to_csv(tmp_path / "spend.csv.gz", index=False)
+    (tmp_path / "spend.csv").write_text("month\n")  # stale plain file: the compressed one wins
+    assert len(m.load_csvs(tmp_path)[1]) == len(spend)
+    m.write_data_file(spend, tmp_path, "spend.csv")
+    assert not (tmp_path / "spend.csv.gz").exists() and len(m.load_csvs(tmp_path)[1]) == len(spend)
 
 
 def test_a_checkpoint_for_another_window_is_refused(tmp_path):

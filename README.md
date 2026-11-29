@@ -66,7 +66,9 @@ python aws_carbon_model.py predict --model model/model.json --project examples/p
 
 `pull` values each account's monthly usage, per Region, service and usage type, at the public on-demand price; Spot usage is valued at the matching on-demand price. Where a usage type sells under several products (operating systems, database engines), it takes the lowest price, because licenses carry no carbon.
 
-The log reports the share of spend at list price; at least 95% is needed to export. It also lists the largest usage without a public price (all of it goes to `data/unpriced.csv`), and the largest "Other" services, so you can spot AWS Marketplace products. Prices are cached in `~/.cache/aws-carbon-intensity-pool/`. Every Cost Explorer request is saved in `data/checkpoint/`: if the session ends, for example on CloudShell's 20 to 30 minute inactivity timeout, run the same command again and it resumes. `--workers` sets how many services are queried in parallel (default 4); `--fresh` starts over.
+The log reports the share of spend at list price; at least 95% is needed to export. It also lists the largest usage without a public price (all of it goes to `data/unpriced.csv`), and the largest "Other" services, so you can spot AWS Marketplace products. Prices are cached in `~/.cache/aws-carbon-intensity-pool/`. Every Cost Explorer request is saved, compressed, in `data/checkpoint/`: if the session ends, for example on CloudShell's 20 to 30 minute inactivity timeout, run the same command again and it resumes. Once complete, rerunning rebuilds `data/spend.csv.gz` without any AWS request, for example after an update of the script. `--workers` sets how many services are queried in parallel (default 4); `--fresh` starts over.
+
+CloudShell has 2 GiB of memory and 1 GB of storage in your home folder. The pull, fit and diagnose stay within both for estates of several hundred accounts. If the disk fills, `pip cache purge` frees pip's download cache, and `du -sh ~/.local ~/.cache data/*` shows what else takes space.
 
 To use a FOCUS export instead (Databricks or Athena), add `--source focus --focus-table <table>`, after checking `FOCUS_COLUMNS` at the top of the script against your table.
 
@@ -87,7 +89,7 @@ See [PROTOCOL.md](PROTOCOL.md). In short: fit on 12 months of list-price data, `
 
 | Command | What it does |
 | --- | --- |
-| `pull` | Carbon from the AWS Sustainability API, and spend at public list price from Cost Explorer and the Price List API (or FOCUS), into `carbon.csv` and `spend.csv` |
+| `pull` | Carbon from the AWS Sustainability API, and spend at public list price from Cost Explorer and the Price List API (or FOCUS), into `carbon.csv` and `spend.csv.gz` |
 | `fit` | Fits both scope groups, cross-validates on held-out accounts, bootstraps intervals; `--prior` uses the pool |
 | `diagnose` | Compares fit options on your data quickly, to find why a fit fails |
 | `predict` | Monthly kgCO2e for a project CSV (`region, service, monthly_spend_usd`, services as AWS product codes) |
