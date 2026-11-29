@@ -1,0 +1,207 @@
+"""EC2 and S3 usage components, the cross-bucket copies and the diagnose command, on synthetic data where
+AWS reports EBS carbon under Other and S3 carbon follows GB stored rather than dollars."""
+import json
+import logging
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import aws_carbon_model as m  # noqa: E402
+
+ALPHA = {"eu-west-1": (1.3, 1.0), "eu-west-3": (0.2, 1.0), "us-east-1": (1.0, 1.0)}
+SMALL_REGIONS = [f"ap-test-{i}" for i in range(8)]  # governance services only, in every account
+BETA = {  # (service, component): (kg per $, bucket the carbon is reported in)
+    ("AmazonEC2", "compute"): (0.050, "EC2"),
+    ("AmazonEC2", "accelerated"): (0.080, "EC2"),
+    ("AmazonEC2", "ebs"): (0.030, "Other"),
+    ("AmazonEC2", "transfer"): (0.0, "EC2"),
+    ("AmazonS3", "storage"): (0.030, "S3"),
+    ("AmazonS3", "archive"): (0.300, "S3"),
+    ("AmazonS3", "requests"): (0.0, "S3"),
+    ("AmazonRDS", ""): (0.050, "Other"),
+    ("AmazonCloudWatch", ""): (0.005, "Other"),
+    ("AWSConfig", ""): (0.002, "Other"),
+}
+
+
+def make_data(n_accounts=300, n_months=6, seed=3):
+    rng = np.random.default_rng(seed)
+    months = [str(p) for p in pd.period_range("2026-01", periods=n_months, freq="M")]
+    rows = []
+    for a in range(n_accounts):
+        acct = f"{a:012d}"
+        size = rng.lognormal(0, 1.2)
+        regions = [r for r in ALPHA if rng.random() < 0.6] or ["eu-west-1"]
+        ebs, transfer = rng.uniform(0.1, 0.6), rng.uniform(0.0, 0.4)
+        gpu = rng.random() < 0.15
+        archive, requests = rng.uniform(0, 0.7), rng.uniform(0, 0.5)
+        rds = rng.random() < 0.5
+        for mth in months:
+            for r in regions:
+                x = 1000 * size / len(regions) * rng.lognormal(0, 0.1)
+                rows += [(mth, acct, r, "AmazonEC2", "compute", x), (mth, acct, r, "AmazonEC2", "ebs", x * ebs),
+                         (mth, acct, r, "AmazonEC2", "transfer", x * transfer),
+                         (mth, acct, r, "AmazonS3", "storage", 0.3 * x * (1 - archive)),
+                         (mth, acct, r, "AmazonS3", "archive", 0.3 * x * archive * 0.1),
+                         (mth, acct, r, "AmazonS3", "requests", 0.3 * x * requests),
+                         (mth, acct, r, "AmazonCloudWatch", "", 0.05 * x)]
+                if gpu:
+                    rows.append((mth, acct, r, "AmazonEC2", "accelerated", 2 * x))
+                if rds:
+                    rows.append((mth, acct, r, "AmazonRDS", "", 0.6 * x))
+            for r in regions + SMALL_REGIONS:
+                rows.append((mth, acct, r, "AWSConfig", "", 15 * rng.lognormal(0, 0.2)))
+    spend = pd.DataFrame(rows, columns=["month", "account_id", "region", "service", "component", "spend_usd"])
+    spend["bucket"] = spend["service"].map(m.bucket_of)
+    spend["price_basis"] = "list"
+    beta = spend.apply(lambda r: BETA[(r["service"], r["component"])], axis=1)
+    spend["kg_per_usd"], spend["carbon_bucket"] = [b for b, _ in beta], [c for _, c in beta]
+    alpha2 = spend["region"].map(lambda r: ALPHA.get(r, (0.5, 1.0))[0])
+    spend["s2"] = spend["spend_usd"] * spend["kg_per_usd"] * 0.6 * alpha2
+    spend["s13"] = spend["spend_usd"] * spend["kg_per_usd"] * 0.4
+    carbon = spend.groupby(["month", "account_id", "region", "carbon_bucket"], as_index=False)[["s2", "s13"]].sum()
+    carbon = carbon.rename(columns={"carbon_bucket": "bucket"})
+    noise = rng.lognormal(0, 0.03, len(carbon))
+    carbon["scope2_lbm_kg"] = carbon["s2"] * noise
+    carbon["scope1_kg"] = 0.03 * carbon["s13"] * noise
+    carbon["scope3_lbm_kg"] = 0.97 * carbon["s13"] * noise
+    carbon["total_lbm_kg"] = carbon[["scope1_kg", "scope2_lbm_kg", "scope3_lbm_kg"]].sum(axis=1)
+    carbon["model_version"] = "v3.0.1"
+    spend = spend[["month", "account_id", "region", "service", "component", "bucket", "spend_usd", "price_basis"]]
+    return carbon[["month", "account_id", "region", "bucket", "model_version"] + m.CARBON_COLS], spend
+
+
+@pytest.fixture(scope="module")
+def data():
+    logging.disable(logging.WARNING)
+    yield make_data()
+    logging.disable(logging.NOTSET)
+
+
+def fit(carbon, spend, **kw):
+    cfg = m.Settings(bootstrap=0, **kw)
+    ds = m.prepare(carbon, spend, cfg)
+    w = m._weights(ds, cfg)
+    full = np.ones(len(ds.row_spend))
+    fits = {g: m.fit_group(ds, y, w, full, cfg) for g, y in ds.targets.items()}
+    return ds, fits, m.calibration(ds, fits, ("EC2", "S3", "Other"))
+
+
+def total_beta(ds, fits, feature):
+    j = ds.features.index(feature)
+    return sum(f[1][j] for f in fits.values())
+
+
+def test_usage_types_map_to_components():
+    cases = {
+        ("AmazonEC2", "EUW3-BoxUsage:m6i.xlarge"): "compute",
+        ("AmazonEC2", "EU-SpotUsage:g5.2xlarge"): "accelerated",
+        ("AmazonEC2", "EU-ReservedHostUsage:u-6tb1"): "highmem",
+        ("AmazonEC2", "EU-BoxUsage:x2idn.16xlarge"): "highmem",
+        ("AmazonEC2", "EU-EBS:VolumeUsage.gp3"): "ebs",
+        ("AmazonEC2", "EU-EBS:SnapshotUsage"): "snapshot",
+        ("AmazonEC2", "EU-NatGateway-Bytes"): "nat",
+        ("AmazonEC2", "EU-DataTransfer-Regional-Bytes"): "transfer",
+        ("AmazonEC2", "EUW3-EU-AWS-Out-Bytes"): "transfer",
+        ("AmazonEC2", "EU-ElasticIP:IdleAddress"): "other",
+        ("AmazonS3", "EU-TimedStorage-ByteHrs"): "storage",
+        ("AmazonS3", "EU-TimedStorage-INT-FA-ByteHrs"): "storage",
+        ("AmazonS3", "EU-TimedStorage-SIA-ByteHrs"): "infrequent",
+        ("AmazonS3", "EU-TimedStorage-GIR-ByteHrs"): "infrequent",
+        ("AmazonS3", "EU-TimedStorage-INT-AIA-ByteHrs"): "infrequent",
+        ("AmazonS3", "EU-TimedStorage-GDA-ByteHrs"): "archive",
+        ("AmazonS3", "EU-TimedStorage-INT-AA-ByteHrs"): "archive",
+        ("AmazonS3", "EU-TimedStorage-GlacierByteHrs"): "archive",
+        ("AmazonS3", "EU-Requests-Tier1"): "requests",
+        ("AmazonS3", "EU-Select-Scanned-Bytes"): "requests",
+        ("AmazonS3", "EU-DataTransfer-Out-Bytes"): "transfer",
+        ("AmazonS3", "EU-EarlyDelete-SIA"): "other",
+        ("AmazonRDS", "EU-InstanceUsage:db.r6g.large"): "",
+    }
+    for (svc, ut), want in cases.items():
+        assert m.component_of(svc, ut) == want, (svc, ut)
+    assert m.bucket_of("AmazonEC2:ebs") == "EC2" and m.bucket_of("AmazonEC2:ebs@Other") == "Other"
+    assert m.bucket_of("AmazonS3:archive") == "S3" and m.bucket_of("AmazonRDS") == "Other"
+
+
+def test_components_and_cross_bucket_copies_fit_where_whole_services_cannot(data):
+    carbon, spend = data
+    ds_whole, _, whole = fit(carbon, spend, components=False, cross_bucket=False)
+    assert "AmazonEC2" in ds_whole.features
+    assert whole["EC2"] > 0.15 and whole["S3"] > 0.15  # the mixes differ by account, the dollars mislead
+    ds, fits, split = fit(carbon, spend)
+    assert split["EC2"] < 0.05 and split["S3"] < 0.05 and split["Other"] < 0.05
+    assert total_beta(ds, fits, "AmazonEC2:ebs@Other") == pytest.approx(0.030, rel=0.15)  # found under Other
+    assert total_beta(ds, fits, "AmazonEC2:ebs") < 0.003
+    assert total_beta(ds, fits, "AmazonEC2:transfer") < 0.003
+    assert total_beta(ds, fits, "AmazonS3:archive") > 5 * total_beta(ds, fits, "AmazonS3:storage")
+    assert set(ds.service_mix["AmazonEC2"]) == {"AmazonEC2:compute", "AmazonEC2:accelerated", "AmazonEC2:ebs",
+                                                "AmazonEC2:transfer"}
+    assert sum(ds.service_mix["AmazonS3"].values()) == pytest.approx(1.0)
+
+
+def test_baseline_ignores_the_cross_bucket_copies(data):
+    carbon, spend = data
+    ds, _, _ = fit(carbon, spend)
+    other = ds.bucket == "Other"
+    copies = [j for j, f in enumerate(ds.features) if "@" in f]
+    assert copies and np.allclose(ds.row_total - ds.row_spend, ds.X[:, copies].sum(axis=1))
+    own = [j for j, f in enumerate(ds.features) if "@" not in f and m.bucket_of(f) == "Other"]
+    assert np.allclose(ds.row_spend[other], ds.X[other][:, own].sum(axis=1))
+
+
+def test_small_components_join_other(data):
+    carbon, spend = data
+    extra = spend[spend["component"] == "compute"].head(3).assign(component="highmem")
+    ds = m.prepare(carbon, pd.concat([spend, extra]), m.Settings(bootstrap=0))
+    assert "AmazonEC2:highmem" not in ds.features and "AmazonEC2:other" in ds.features
+
+
+def test_fit_predict_export_with_components(data, tmp_path):
+    carbon, spend = data
+    d = tmp_path / "data"
+    d.mkdir()
+    carbon.to_csv(d / "carbon.csv", index=False)
+    spend.to_csv(d / "spend.csv", index=False)
+    m.main(["fit", "--data", str(d), "--out", str(tmp_path / "model"), "--bootstrap", "30", "--folds", "3", "--months", "0"])
+    model = json.loads((tmp_path / "model" / "model.json").read_text())
+    assert "AmazonEC2:ebs@Other" in model["features"] and "AmazonEC2" in model["service_mix"]
+
+    project = pd.DataFrame({"region": ["eu-west-1"] * 3, "service": ["AmazonEC2", "AmazonEC2:ebs", "AmazonRDS"],
+                            "monthly_spend_usd": [1000.0, 1000.0, 1000.0]})
+    est = m.predict_project(model, project).set_index("service")
+    a = (model["groups"]["scope2_lbm"]["alpha"][model["regions"].index("eu-west-1")])
+    feats = model["features"]
+    ebs = sum(model["groups"]["scope2_lbm"]["beta"][feats.index(f)] for f in ("AmazonEC2:ebs", "AmazonEC2:ebs@Other"))
+    assert est.loc["AmazonEC2:ebs", "scope2_lbm_kg"] == pytest.approx(a * ebs * 1000)  # both buckets counted
+    mix = model["service_mix"]["AmazonEC2"]
+    whole = sum(sh * sum(model["groups"]["scope2_lbm"]["beta"][feats.index(f)]
+                         for f in feats if m.feature_base(f) == c) for c, sh in mix.items())
+    assert est.loc["AmazonEC2", "scope2_lbm_kg"] == pytest.approx(a * whole * 1000)
+    assert est.loc["AmazonEC2", "total_kg_p5"] < est.loc["AmazonEC2", "total_kg"] < est.loc["AmazonEC2", "total_kg_p95"]
+
+    out = tmp_path / "contributions" / "v3.0.1" / "acme-test.json"
+    m.main(["export", "--model", str(tmp_path / "model" / "model.json"), "--contributor", "acme-test", "--out", str(out)])
+    assert m.validate_contribution(out) == []
+    doc = json.loads(out.read_text())
+    assert "AmazonEC2:ebs@Other" in doc["scope_groups"]["scope2_lbm"]["services"]
+
+
+def test_diagnose_compares_the_options(data):
+    carbon, spend = data
+    report = m.diagnose(carbon, spend, m.Settings(folds=3))
+    for label, _, _ in m.DIAGNOSE_SPECS:
+        assert report.count(label) >= 3
+    assert "best option: components + EC2 extras in Other" in report
+    assert "AmazonEC2 spend by component" in report and "AmazonEC2:ebs@Other" in report
+
+
+def test_diagnose_without_components_still_runs(data):
+    carbon, spend = data
+    report = m.diagnose(carbon, spend.drop(columns="component"), m.Settings(folds=3))
+    assert "skipped: spend.csv has no component column" in report

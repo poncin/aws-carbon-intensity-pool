@@ -22,6 +22,7 @@ fed back to each company as a prior that mainly helps services it has little dat
 Subcommands
   pull       download carbon (AWS Sustainability API) and list-price spend into CSVs
   fit        fit, validate on held-out accounts, write model/ files (optionally --prior)
+  diagnose   compare fit options quickly on your data, to see why a fit fails
   predict    estimate a project's monthly emissions from forecast list-price spend
   export     write the shareable contribution file: coefficients only, no spend
   validate   check contribution files against the protocol
@@ -43,13 +44,18 @@ Run `pull` from the AWS Organizations management (payer) account.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
 import os
 import re
+import shutil
 import sys
+import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -58,7 +64,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.2.0"
+SCRIPT_VERSION = "0.3.0"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -99,9 +105,38 @@ FOCUS_COLUMNS = {
 FOCUS_PROVIDERS = ("AWS", "AMAZON WEB SERVICES")  # compared upper-case
 LIST_SHARE_MIN = 0.95  # share of spend at public list price needed to export a model
 
+# Usage components of EC2 and S3, matched on the usage type in this order (the last rule catches the rest).
+# AWS allocates EC2 carbon by normalized instance-hours and S3 carbon by GB-month stored, so volumes,
+# transfer and requests carry very different carbon per dollar from instances and stored data.
+SERVICE_COMPONENTS = {
+    "AmazonEC2": [
+        ("nat", r"NatGateway"),
+        ("snapshot", r"EBS:(Snapshot|FastSnapshotRestore)|SnapshotArchive"),
+        ("ebs", r"EBS:"),
+        ("transfer", r"DataTransfer|Bytes$"),
+        ("accelerated", r":(p|gr?|inf|trn|dl|f|vt)\d"),
+        ("highmem", r":(u-|u\d|x\d)"),
+        ("compute", r"BoxUsage|SpotUsage|HostUsage|DedicatedUsage|DedicatedRes|Unused|HeavyUsage|CPUCredits|EBSOptimized"),
+        ("other", r""),
+    ],
+    "AmazonS3": [
+        ("archive", r"TimedStorage.*(Glacier|GDA|INT-AA|INT-DAA)"),
+        ("infrequent", r"TimedStorage.*(SIA|ZIA|INT-IA|INT-AIA|GIR)"),
+        ("storage", r"TimedStorage"),
+        ("requests", r"Requests|Retrieval|Select-|Restore|Batch"),
+        ("transfer", r"DataTransfer|Bytes$"),
+        ("other", r""),
+    ],
+}
+_COMPONENT_RES = {s: [(c, re.compile(rx)) for c, rx in rules] for s, rules in SERVICE_COMPONENTS.items()}
+# Components that may be reported under "Other" rather than their service's bucket: each also gets a
+# coefficient in the Other bucket (feature "<service>:<component>@Other"), and the fit decides
+CROSS_BUCKET = {"AmazonEC2:ebs": "Other", "AmazonEC2:snapshot": "Other", "AmazonEC2:nat": "Other",
+                "AmazonEC2:transfer": "Other", "AmazonEC2:other": "Other"}
+
 CONTRIBUTOR_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,39}$")
 REGION_RE = re.compile(r"^[a-z0-9-]+$")
-SERVICE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+SERVICE_RE = re.compile(r"^[A-Za-z0-9._-]+(:[a-z0-9-]+)?(@[A-Za-z0-9]+)?$")
 VERSION_RE = re.compile(r"^v\d+(\.\d+)*$")
 ACCOUNT_BANDS = [(1000, "1000+"), (200, "200-999"), (50, "50-199"), (10, "10-49"), (0, "<10")]
 MIN_EXPORT_ACCOUNTS = 3     # a service or Region seen in fewer accounts is not exported
@@ -113,8 +148,25 @@ TAU_PSEUDO_COMPANIES = 4    # a service's own spread is blended with the pooled 
 SE_FLOOR = 1e-3
 
 
-def bucket_of(service) -> str:
-    return CARBON_BUCKET_BY_SERVICE.get(str(service), "Other")
+def bucket_of(feature) -> str:
+    """Carbon bucket of a service ("AmazonEC2"), a component ("AmazonEC2:ebs") or a cross-bucket copy ("...@Other")."""
+    f = str(feature)
+    if "@" in f:
+        return f.split("@", 1)[1]
+    return CARBON_BUCKET_BY_SERVICE.get(f.split(":", 1)[0], "Other")
+
+
+def feature_base(feature) -> str:
+    """The spend line a feature prices: "AmazonEC2:ebs@Other" -> "AmazonEC2:ebs"."""
+    return str(feature).split("@", 1)[0]
+
+
+def component_of(service, usage_type) -> str:
+    rules = _COMPONENT_RES.get(str(service))
+    if not rules:
+        return ""
+    ut = str(usage_type)
+    return next(c for c, rx in rules if rx.search(ut))
 
 
 def norm_region(region) -> str:
@@ -214,16 +266,33 @@ def pull_carbon(session, start: str, end: str) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 CE_RECORD_TYPES = {"usage", "savingsplancoveredusage", "discountedusage"}  # all usage, whatever covers it
-SUPPORT_SERVICE_RE = re.compile(r"support", re.IGNORECASE)  # AWS Support plans carry no carbon
-DATA_TRANSFER_RE = re.compile(r"DataTransfer|Bytes$")  # often priced under AWSDataTransfer, not their service
-PRICE_BATCH = 25  # usage types per Price List request
+# Support and advisory plans: people, not infrastructure, so no carbon of their own
+NO_CARBON_SERVICE_RE = re.compile(r"support|countdown", re.IGNORECASE)
+PRICE_VALUE_MAX = 1000  # characters per Price List filter value; the API allows 1,024
+PRICE_CACHE_VERSION = 2
 
-# Cost Explorer service names that differ from the Price List's own service names.
+# Cost Explorer service names whose Price List code must not be guessed.
 # Add an entry here when `pull` reports a service without a Price List code.
 CE_SERVICE_CODES = {
     "Amazon Elastic Compute Cloud - Compute": "AmazonEC2",
     "EC2 - Other": "AmazonEC2",  # EBS, NAT Gateway, Elastic IPs, EC2 data transfer
+    "Amazon Simple Storage Service": "AmazonS3",
+    "Amazon CloudFront": "AmazonCloudFront",
 }
+
+# Price List names to try, in order, when a billed usage type has no price under its own name
+PRICE_NAME_ALIASES = [
+    ("SpotUsage-Fargate-", "Fargate-"),  # Fargate Spot: the same capacity as on-demand Fargate
+    ("SpotUsage", "BoxUsage"),           # Spot has no list price: the matching on-demand instance
+    ("ReservedHostUsage", "HostUsage"),  # Dedicated Host covered by a host reservation
+    ("ShieldProtected-", ""),            # AWS WAF on resources protected by Shield Advanced
+]
+# Price List codes to try for usage billed under one service but priced under another
+PRICE_FALLBACK_CODES = [
+    (re.compile(r"DataTransfer|Bytes$"), "AWSDataTransfer"),
+    (re.compile(r"Fargate"), "AmazonECS"),  # EKS on Fargate is priced with ECS
+    (re.compile(r"-GDA-"), "AmazonS3GlacierDeepArchive"),  # S3 Glacier Deep Archive has its own code
+]
 
 
 def _norm_label(value: str) -> str:
@@ -236,8 +305,12 @@ def _norm_service_name(name: str) -> str:
 
 
 def _and(*exprs):
-    exprs = [e for e in exprs if e]
-    return exprs[0] if len(exprs) == 1 else {"And": list(exprs)}
+    """One flat And: Cost Explorer refuses an And nested inside another."""
+    flat = []
+    for e in exprs:
+        if e:
+            flat.extend(e["And"] if "And" in e else [e])
+    return flat[0] if len(flat) == 1 else {"And": flat}
 
 
 def _dim(key, values):
@@ -259,26 +332,8 @@ def _ce_dimension_values(ce, key: str, tp: dict, flt=None) -> list[str]:
             return values
 
 
-def _ce_groups(ce, tp: dict, flt, group_keys, metrics):
-    """Yield (month, keys, {metric: amount}) from GetCostAndUsage, all pages."""
-    token = None
-    while True:
-        kw = {"TimePeriod": tp, "Granularity": "MONTHLY", "Metrics": metrics, "Filter": flt,
-              "GroupBy": [{"Type": "DIMENSION", "Key": k} for k in group_keys]}
-        if token:
-            kw["NextPageToken"] = token
-        resp = ce.get_cost_and_usage(**kw)
-        for t in resp.get("ResultsByTime", []):
-            month = str(t["TimePeriod"]["Start"])[:7]
-            for g in t.get("Groups", []):
-                yield month, tuple(g["Keys"]), {m: float(g["Metrics"][m]["Amount"]) for m in metrics}
-        token = resp.get("NextPageToken")
-        if not token:
-            return
-
-
 def price_list_service_codes(session, cache_path: Path | None = None) -> dict:
-    """{normalized service name: Price List service code}, from the Price List's own service names."""
+    """{normalized service name: [Price List service codes]}, from the Price List's own service names."""
     from botocore.exceptions import ClientError
 
     if cache_path and cache_path.exists():
@@ -297,7 +352,7 @@ def price_list_service_codes(session, cache_path: Path | None = None) -> dict:
             break
     out = {}
     for code, has_name in services:
-        out.setdefault(_norm_service_name(code), code)
+        out.setdefault(_norm_service_name(code), set()).add(code)
         if not has_name:
             continue
         token = None
@@ -310,10 +365,11 @@ def price_list_service_codes(session, cache_path: Path | None = None) -> dict:
             except ClientError:
                 break
             for v in resp.get("AttributeValues", []):
-                out[_norm_service_name(v["Value"])] = code
+                out.setdefault(_norm_service_name(v["Value"]), set()).add(code)
             token = resp.get("NextToken")
             if not token:
                 break
+    out = {k: sorted(v) for k, v in out.items()}
     log.info("Price List: %d service codes, %d service names", len(services), len(out))
     if cache_path:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -321,9 +377,51 @@ def price_list_service_codes(session, cache_path: Path | None = None) -> dict:
     return out
 
 
-def _price_lookup_name(usage_type: str) -> str:
-    """Spot usage has no list price: price it at the matching on-demand instance."""
-    return usage_type.replace("SpotUsage", "BoxUsage")
+def service_candidates(name: str, names: dict):
+    """(service key, Price List codes to try) for a Cost Explorer service name.
+
+    The key is the code features are named after: fixed for EC2, S3 and CloudFront, otherwise the
+    code named like the service. Later candidates cover services whose prices moved to another
+    code, such as a newer version (AmazonInspectorV2).
+    """
+    n = _norm_service_name(name)
+    direct = list(names.get(n, []))
+    versioned = sorted({c for k, cs in names.items() if re.fullmatch(re.escape(n) + r"v\d+", k) for c in cs})
+    key = CE_SERVICE_CODES.get(name) or next((c for c in direct if _norm_service_name(c) == n), None) \
+        or (direct[0] if direct else None) or (versioned[0] if versioned else None)
+    if key is None:
+        return None, []
+    ordered = []
+    for c in [key] + direct + versioned:
+        if c not in ordered:
+            ordered.append(c)
+    return key, ordered
+
+
+def _price_names(usage_type: str) -> list:
+    names = [usage_type]
+    for old, new in PRICE_NAME_ALIASES:
+        if old in usage_type:
+            alias = usage_type.replace(old, new)
+            if alias not in names:
+                names.append(alias)
+    return names
+
+
+def _value_batches(names, limit: int = PRICE_VALUE_MAX):
+    """Group names so each comma-joined filter value stays within the API's length limit."""
+    batch, size = [], 0
+    for n in names:
+        if len(n) > limit:
+            continue
+        extra = len(n) + (1 if batch else 0)
+        if batch and size + extra > limit:
+            yield batch
+            batch, size, extra = [], 0, len(n)
+        batch.append(n)
+        size += extra
+    if batch:
+        yield batch
 
 
 def _on_demand_price(terms: dict) -> float | None:
@@ -339,26 +437,43 @@ def _on_demand_price(terms: dict) -> float | None:
     return best
 
 
-def public_prices(session, wanted: dict, cache_path: Path | None = None) -> dict:
-    """{(service code, usage type): public on-demand USD per unit, or None}.
+def public_prices(session, wanted: dict, candidates: dict | None = None, cache_path: Path | None = None) -> dict:
+    """{(service key, usage type): public on-demand USD per unit, or None}.
 
-    For a usage type sold under several products (operating systems, database engines,
-    pre-installed software), the lowest price is kept: licenses carry no carbon. Data transfer
-    usage types not found under their own service are looked up under AWSDataTransfer.
+    For each usage type, tries its name and aliases (Spot as on-demand...) under the service's
+    candidate codes, then under fallback codes (AWSDataTransfer, AmazonECS for Fargate). For a
+    name sold under several products (operating systems, database engines, pre-installed
+    software), the lowest price is kept: licenses carry no carbon.
+
+    The cache holds Price List lookups, "code|name" -> price or null (asked, no price). Failed
+    requests are not cached, so the next run retries them; lookups are saved as they go.
     """
     from botocore.exceptions import ClientError
 
+    candidates = candidates or {}
     cache = {}
     if cache_path and cache_path.exists():
-        cache = json.loads(cache_path.read_text())
+        raw = json.loads(cache_path.read_text())
+        if raw.get("_version") == PRICE_CACHE_VERSION:
+            cache = raw
+        else:  # earlier versions could cache failed lookups as misses: keep only the prices found
+            cache = {k: v for k, v in raw.items() if not k.startswith("_") and v is not None}
+            log.info("Price cache from an earlier version: %d prices kept, misses looked up again", len(cache))
+    cache["_version"] = PRICE_CACHE_VERSION
     pricing = session.client("pricing", region_name="us-east-1", config=_boto_config())
-    calls = 0
+    stats = {"calls": 0, "failed": 0}
+
+    def save():
+        if cache_path:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cache, sort_keys=True))
+            tmp.replace(cache_path)
 
     def query(code, names):
-        nonlocal calls
-        found = {}
-        for i in range(0, len(names), PRICE_BATCH):
-            batch, token = names[i:i + PRICE_BATCH], None
+        todo = sorted(n for n in set(names) if f"{code}|{n}" not in cache)
+        for batch in _value_batches(todo):
+            found, token, ok = {}, None, True
             while True:
                 kw = {"ServiceCode": code, "FormatVersion": "aws_v1", "MaxResults": 100,
                       "Filters": [{"Type": "ANY_OF", "Field": "usagetype", "Value": ",".join(batch)}]}
@@ -367,9 +482,13 @@ def public_prices(session, wanted: dict, cache_path: Path | None = None) -> dict
                 try:
                     resp = pricing.get_products(**kw)
                 except ClientError as err:
-                    log.warning("Price List has no prices for %s (%s)", code, err.response["Error"]["Code"])
-                    return found
-                calls += 1
+                    e = err.response["Error"]
+                    level = logging.INFO if e.get("Code") == "NotFoundException" else logging.WARNING
+                    log.log(level, "Price List request failed for %s (%s: %s)", code, e.get("Code"), e.get("Message", ""))
+                    ok = e.get("Code") == "NotFoundException"  # no such service code: a real miss
+                    stats["failed"] += 0 if ok else 1
+                    break
+                stats["calls"] += 1
                 for item in resp.get("PriceList", []):
                     doc = json.loads(item) if isinstance(item, str) else item
                     ut = doc.get("product", {}).get("attributes", {}).get("usagetype")
@@ -379,34 +498,173 @@ def public_prices(session, wanted: dict, cache_path: Path | None = None) -> dict
                 token = resp.get("NextToken")
                 if not token:
                     break
-        return found
+            for n in batch:
+                if n in found:
+                    cache[f"{code}|{n}"] = found[n]
+                elif ok:
+                    cache[f"{code}|{n}"] = None
+            if stats["calls"] % 50 == 0:
+                save()
 
-    transfer = {}
-    for code in sorted(wanted):
-        lookups = {}
-        for ut in wanted[code]:
-            key = f"{code}|{ut}"
-            if key not in cache:
-                lookups.setdefault(_price_lookup_name(ut), []).append(key)
-        found = query(code, sorted(lookups)) if lookups else {}
-        for name, keys in lookups.items():
-            for key in keys:
-                cache[key] = found.get(name)
-            if found.get(name) is None and DATA_TRANSFER_RE.search(name) and code != "AWSDataTransfer":
-                transfer.setdefault(name, []).extend(keys)
-    if transfer:
-        found = query("AWSDataTransfer", sorted(transfer))
-        for name, keys in transfer.items():
-            for key in keys:
-                cache[key] = found.get(name)
-    if cache_path:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(json.dumps(cache, sort_keys=True))
-    log.info("Price List: %d requests, %d usage types priced", calls, sum(v is not None for v in cache.values()))
-    return {tuple(k.split("|", 1)): v for k, v in cache.items()}
+    items = [(key, ut) for key, uts in wanted.items() for ut in sorted(uts)]
+    codes_for = {}
+    for key, ut in items:
+        codes = list(candidates.get(key) or [key])
+        codes += [c for rx, c in PRICE_FALLBACK_CODES if rx.search(ut) and c not in codes]
+        codes_for[(key, ut)] = codes
+
+    def resolve(key, ut):
+        """(price, done): done is False while some lookup is still unknown."""
+        for code in codes_for[(key, ut)]:
+            for n in _price_names(ut):
+                v = cache.get(f"{code}|{n}", "?")
+                if v == "?":
+                    return None, False
+                if v is not None:
+                    return v, True
+        return None, True
+
+    rounds = max((len(c) for c in codes_for.values()), default=0)
+    for r in range(rounds):  # the service's own code first; other codes only for what is still unpriced
+        by_code = {}
+        for (key, ut), codes in codes_for.items():
+            if r < len(codes) and resolve(key, ut) == (None, False):
+                tried_before = all(f"{c}|{n}" in cache for c in codes[:r] for n in _price_names(ut))
+                if tried_before:
+                    by_code.setdefault(codes[r], set()).update(_price_names(ut))
+        for i, code in enumerate(sorted(by_code), 1):
+            query(code, by_code[code])
+            if i % 25 == 0:
+                log.info("Price List: %d/%d services looked up (round %d)", i, len(by_code), r + 1)
+                save()
+    save()
+
+    out, unknown = {}, 0
+    for key, ut in items:
+        price, done = resolve(key, ut)
+        out[(key, ut)] = price
+        unknown += 0 if done else 1
+    log.info("Price List: %d requests, %d of %d usage types priced", stats["calls"],
+             sum(v is not None for v in out.values()), len(out))
+    if unknown:
+        log.warning("%d usage types could not be looked up (%d failed requests); rerun pull to retry them",
+                    unknown, stats["failed"])
+    return out
 
 
-def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None) -> pd.DataFrame:
+CE_METRICS = ["UsageQuantity", "UnblendedCost"]
+UNIT_COLS = ["month", "account_id", "usage_type", "quantity", "billed_usd"]
+
+
+class Checkpoint:
+    """Progress of a Cost Explorer pull, saved after every request so a rerun resumes where it stopped.
+
+    Lives in <out>/checkpoint: state.json for progress, one CSV per page of results. CloudShell keeps
+    the home folder between sessions, so an interrupted pull loses at most one request.
+    """
+
+    def __init__(self, folder: Path, params: dict, fresh: bool = False):
+        if fresh and folder.exists():
+            shutil.rmtree(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        self.dir, self.path, self.lock = folder, folder / "state.json", threading.Lock()
+        resumed = self.path.exists()
+        self.state = json.loads(self.path.read_text()) if resumed else {"params": params}
+        if self.state.get("params") != params:
+            raise SystemExit(f"{folder} holds a pull for {self.state.get('params')}; add --fresh to start a new one")
+        if resumed:
+            done = sum(1 for k, v in self.state.items() if k.startswith("done:") and v)
+            log.info("Resuming the Cost Explorer pull saved in %s (%d services already complete)", folder, done)
+        else:
+            self.put("params", params)  # record the window at once, so a different one is refused
+
+    def get(self, key, default=None):
+        with self.lock:
+            return self.state.get(key, default)
+
+    def put(self, key, value):
+        with self.lock:
+            self.state[key] = value
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.state))
+            tmp.replace(self.path)
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_")[:60] + "-" + hashlib.sha1(name.encode()).hexdigest()[:8]
+
+
+def _ce_page(ce, tp: dict, flt, token=None):
+    """One page of GetCostAndUsage grouped by account and usage type."""
+    kw = {"TimePeriod": tp, "Granularity": "MONTHLY", "Metrics": CE_METRICS, "Filter": flt,
+          "GroupBy": [{"Type": "DIMENSION", "Key": "LINKED_ACCOUNT"}, {"Type": "DIMENSION", "Key": "USAGE_TYPE"}]}
+    if token:
+        kw["NextPageToken"] = token
+    resp = ce.get_cost_and_usage(**kw)
+    rows = [(str(t["TimePeriod"]["Start"])[:7], g["Keys"][0], g["Keys"][1],
+             float(g["Metrics"]["UsageQuantity"]["Amount"]), float(g["Metrics"]["UnblendedCost"]["Amount"]))
+            for t in resp.get("ResultsByTime", []) for g in t.get("Groups", [])]
+    return rows, resp.get("NextPageToken")
+
+
+def _pull_unit(ce, tp, flt, ck: Checkpoint, key: str, folder: Path):
+    """All pages of one query into folder/p00000.csv, p00001.csv..., resuming from the saved page token."""
+    from botocore.exceptions import ClientError
+
+    st = ck.get(key) or {"pages": 0, "token": None, "done": False}
+    if st["done"]:
+        return
+    if st["pages"] == 0 and folder.exists():
+        shutil.rmtree(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    pages, token, restarted = st["pages"], st["token"], False
+    while True:
+        try:
+            rows, nxt = _ce_page(ce, tp, flt, token)
+        except ClientError as err:
+            if token and not restarted and err.response["Error"]["Code"] == "ValidationException":
+                log.warning("The saved page token for %s is no longer valid; restarting that query", key)
+                shutil.rmtree(folder)
+                folder.mkdir(parents=True)
+                pages, token, restarted = 0, None, True
+                continue
+            raise
+        pd.DataFrame(rows, columns=UNIT_COLS).to_csv(folder / f"p{pages:05d}.csv", index=False)
+        pages, token = pages + 1, nxt
+        ck.put(key, {"pages": pages, "token": token, "done": token is None})
+        if token is None:
+            return
+
+
+def _read_unit(folder: Path) -> pd.DataFrame:
+    files = sorted(folder.glob("p*.csv"))
+    if not files:
+        return pd.DataFrame(columns=UNIT_COLS)
+    return pd.concat([pd.read_csv(f, dtype={"account_id": str, "usage_type": str, "month": str}) for f in files],
+                     ignore_index=True)
+
+
+def _run_all(func, items, workers: int, label: str):
+    items = list(items)
+    if not items:
+        return
+    if workers <= 1:
+        for i, x in enumerate(items, 1):
+            func(x)
+            if i % 10 == 0 or i == len(items):
+                log.info("%s: %d/%d done", label, i, len(items))
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(func, x) for x in items]
+        for i, f in enumerate(as_completed(futures), 1):
+            f.result()
+            if i % 10 == 0 or i == len(items):
+                log.info("%s: %d/%d done", label, i, len(items))
+
+
+def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
+                  checkpoint_dir: Path | None = None, workers: int = 4, fresh: bool = False,
+                  unpriced_path: Path | None = None) -> pd.DataFrame:
     """Usage quantities from Cost Explorer, valued at public on-demand prices.
 
     Covers on-demand, Savings Plan and Reserved Instance covered usage alike, so discounts and
@@ -414,69 +672,113 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None)
     their Price List service code (AmazonEC2, AmazonRDS...), the same product codes FOCUS and the
     carbon data use. Usage with no public price keeps its billed cost and is reported; a model
     is exportable when at least 95% of its spend is at list price.
+
+    Every Cost Explorer request is checkpointed in checkpoint_dir; rerunning the same pull resumes.
     """
     from botocore.exceptions import ClientError
 
+    ck = Checkpoint(checkpoint_dir or Path(tempfile.mkdtemp()), {"start": start, "end": end}, fresh)
     ce = session.client("ce", region_name="us-east-1", config=_boto_config())
     s, e = _month_bounds(start, end)
     tp = {"Start": f"{s:%Y-%m-%d}", "End": f"{e:%Y-%m-%d}"}
-    record_types = [v for v in _ce_dimension_values(ce, "RECORD_TYPE", tp) if _norm_label(v) in CE_RECORD_TYPES]
-    if not record_types:
-        raise SystemExit("Cost Explorer shows no usage record type for this period.")
-    log.info("Usage record types: %s", ", ".join(record_types))
-    rt = _dim("RECORD_TYPE", record_types)
-    base = _and(rt, _dim("BILLING_ENTITY", ["AWS"]))  # AWS, not AWS Marketplace
-    try:
-        services = _ce_dimension_values(ce, "SERVICE", tp, base)
-    except ClientError as err:
-        if err.response["Error"]["Code"] != "ValidationException":
-            raise
-        log.warning("BILLING_ENTITY filter refused (%s); check the largest Other services for Marketplace products",
-                    err.response["Error"].get("Message", ""))
-        base = rt
-        services = _ce_dimension_values(ce, "SERVICE", tp, base)
-    services = sorted(x for x in services if not SUPPORT_SERVICE_RE.search(x))
 
-    names = price_list_service_codes(session, cache_path.with_name("service_codes.json") if cache_path else None)
-    code_of = {x: CE_SERVICE_CODES.get(x) or names.get(_norm_service_name(x)) for x in services}
+    disc = ck.get("discovery")
+    if disc is None:
+        record_types = [v for v in _ce_dimension_values(ce, "RECORD_TYPE", tp) if _norm_label(v) in CE_RECORD_TYPES]
+        if not record_types:
+            raise SystemExit("Cost Explorer shows no usage record type for this period.")
+        billing = True
+        try:
+            services = _ce_dimension_values(ce, "SERVICE", tp, _and(_dim("RECORD_TYPE", record_types),
+                                                                     _dim("BILLING_ENTITY", ["AWS"])))
+        except ClientError as err:
+            if err.response["Error"]["Code"] != "ValidationException":
+                raise
+            log.warning("BILLING_ENTITY filter refused (%s); check the largest Other services for Marketplace products",
+                        err.response["Error"].get("Message", ""))
+            billing = False
+            services = _ce_dimension_values(ce, "SERVICE", tp, _dim("RECORD_TYPE", record_types))
+        disc = {"record_types": record_types, "billing": billing,
+                "services": sorted(services)}
+        ck.put("discovery", disc)
+    log.info("Usage record types: %s", ", ".join(disc["record_types"]))
+    base = _and(_dim("RECORD_TYPE", disc["record_types"]), _dim("BILLING_ENTITY", ["AWS"]) if disc["billing"] else None)
+    services = [x for x in disc["services"] if not NO_CARBON_SERVICE_RE.search(x)]  # also on a resumed pull
+    skipped = sorted(set(disc["services"]) - set(services))
+    if skipped:
+        log.info("Left out, no infrastructure of their own: %s", ", ".join(skipped))
+
+    names = price_list_service_codes(session, cache_path.with_name("service_codes_v2.json") if cache_path else None)
+    code_of, candidates = {}, {}
+    for x in services:
+        key, cands = service_candidates(x, names)
+        code_of[x] = key
+        if key:
+            merged = candidates.setdefault(key, [])
+            merged += [c for c in cands if c not in merged]
     unmapped = [x for x in services if not code_of[x]]
     if unmapped:
         log.warning("No Price List code for %d services; their billed cost is kept: %s", len(unmapped), ", ".join(unmapped))
 
     # Usage types are Region-specific (EUW3-BoxUsage...); learn which Region each belongs to
-    regions = _ce_dimension_values(ce, "REGION", tp, base)
+    regions = ck.get("regions")
+    if regions is None:
+        regions = _ce_dimension_values(ce, "REGION", tp, base)
+        ck.put("regions", regions)
+    ut_dir = ck.dir / "usage_types"
+    ut_dir.mkdir(exist_ok=True)
+
+    def region_usage_types(r):
+        f = ut_dir / f"{r or 'none'}.json"
+        if not f.exists():
+            uts = _ce_dimension_values(ce, "USAGE_TYPE", tp, _and(base, _dim("REGION", [r])))
+            tmp = f.with_suffix(".tmp")
+            tmp.write_text(json.dumps(uts))
+            tmp.replace(f)
+
+    _run_all(region_usage_types, regions, workers, "Regions scanned")
     seen = {}
     for r in regions:
-        for ut in _ce_dimension_values(ce, "USAGE_TYPE", tp, _and(base, _dim("REGION", [r]))):
+        for ut in json.loads((ut_dir / f"{r or 'none'}.json").read_text()):
             seen.setdefault(ut, set()).add(r)
     ambiguous = {ut for ut, rs in seen.items() if len(rs) > 1}
     log.info("Cost Explorer: %d services, %d Regions, %d usage types (%d in several Regions)",
              len(services), len(regions), len(seen), len(ambiguous))
 
-    metrics = ["UsageQuantity", "UnblendedCost"]
-    rows = []
-    for i, name in enumerate(services, 1):
-        key = code_of[name] or name
-        flt = _and(base, _dim("SERVICE", [name]))
-        multi = set()
-        for month, (account, ut), m in _ce_groups(ce, tp, flt, ["LINKED_ACCOUNT", "USAGE_TYPE"], metrics):
-            if ut in ambiguous:
-                multi.add(ut)
-                continue
-            region = next(iter(seen.get(ut, {"global"})))
-            rows.append((month, account, region, key, ut, m["UsageQuantity"], m["UnblendedCost"]))
+    def pull_service(name):
+        if ck.get(f"done:{name}"):
+            return
+        folder = ck.dir / "services" / _slug(name)
+        _pull_unit(ce, tp, _and(base, _dim("SERVICE", [name])), ck, f"svc:{name}", folder / "all")
+        multi = sorted(set(_read_unit(folder / "all")["usage_type"]) & ambiguous)
         for r in sorted(set().union(*(seen[u] for u in multi))) if multi else []:
-            uts = sorted(u for u in multi if r in seen[u])
-            flt_r = _and(base, _dim("SERVICE", [name]), _dim("REGION", [r]), _dim("USAGE_TYPE", uts))
-            for month, (account, ut), m in _ce_groups(ce, tp, flt_r, ["LINKED_ACCOUNT", "USAGE_TYPE"], metrics):
-                rows.append((month, account, r, key, ut, m["UsageQuantity"], m["UnblendedCost"]))
-        if i % 10 == 0 or i == len(services):
-            log.info("Cost Explorer: %d/%d services done", i, len(services))
+            uts = [u for u in multi if r in seen[u]]
+            flt = _and(base, _dim("SERVICE", [name]), _dim("REGION", [r]), _dim("USAGE_TYPE", uts))
+            _pull_unit(ce, tp, flt, ck, f"svc:{name}@{r}", folder / f"region-{r}")
+        ck.put(f"done:{name}", True)
 
-    df = pd.DataFrame(rows, columns=["month", "account_id", "region", "service", "usage_type", "quantity", "billed_usd"])
-    codes = {c for c in code_of.values() if c}
-    wanted = df[df["service"].isin(codes)].groupby("service")["usage_type"].agg(lambda u: set(u)).to_dict()
-    prices = public_prices(session, wanted, cache_path)
+    _run_all(pull_service, services, workers, "Cost Explorer services")
+
+    parts = []
+    for name in services:
+        folder = ck.dir / "services" / _slug(name)
+        main = _read_unit(folder / "all")
+        main = main[~main["usage_type"].isin(ambiguous)].copy()
+        main["region"] = [min(seen[u]) if u in seen else "global" for u in main["usage_type"]]
+        subs = [main]
+        for sub in sorted(folder.glob("region-*")):
+            d = _read_unit(sub)
+            d["region"] = sub.name[len("region-"):]
+            subs.append(d)
+        part = pd.concat(subs, ignore_index=True)
+        part["service"] = code_of[name] or name
+        parts.append(part)
+    df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=UNIT_COLS + ["region", "service"])
+    df = df[["month", "account_id", "region", "service", "usage_type", "quantity", "billed_usd"]]
+    df["quantity"] = df["quantity"].astype(float)
+    df["billed_usd"] = df["billed_usd"].astype(float)
+    wanted = df[df["service"].isin(candidates)].groupby("service")["usage_type"].agg(lambda u: set(u)).to_dict()
+    prices = public_prices(session, wanted, candidates, cache_path)
     df["unit_price"] = [prices.get((c, u)) for c, u in zip(df["service"], df["usage_type"])]
     priced = df["unit_price"].notna() & (df["quantity"] > 0)
     df["spend_usd"] = np.where(priced, df["quantity"] * df["unit_price"].fillna(0), df["billed_usd"])
@@ -488,18 +790,35 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None)
     log.info("Spend at public list price: %.1f%%", 100 * share)
     if share < LIST_SHARE_MIN:
         log.warning("Under %.0f%% of spend has a public price; the model will not be exportable", 100 * LIST_SHARE_MIN)
-    gaps = df[~priced].groupby(["service", "usage_type"])["billed_usd"].sum().nlargest(10)
+    gaps = df[~priced].groupby(["service", "usage_type"], as_index=False)[["billed_usd", "quantity"]].sum()
+    gaps = gaps.sort_values("billed_usd", ascending=False)
     if len(gaps):
+        top = gaps.head(10)
         log.info("Largest usage without a public price: %s",
-                 ", ".join(f"{a}/{b} ${v:,.0f}" for (a, b), v in gaps.items()))
+                 ", ".join(f"{a}/{b} ${v:,.0f}" for a, b, v in zip(top["service"], top["usage_type"], top["billed_usd"])))
+        if unpriced_path:
+            billed_total = df["billed_usd"].clip(lower=0).sum()
+            gaps["share_of_billed"] = (gaps["billed_usd"] / billed_total).round(6) if billed_total > 0 else 0.0
+            gaps.to_csv(unpriced_path, index=False)
+            log.info("All %d usage types without a public price, %s billed: %s",
+                     len(gaps), f"${gaps['billed_usd'].sum():,.0f}", unpriced_path)
     df["region"] = df["region"].map(norm_region)
     df["account_id"] = df["account_id"].astype(str).str.zfill(12)
-    out = df.groupby(["month", "account_id", "region", "service", "price_basis"], as_index=False)[
+    pairs = df[["service", "usage_type"]].drop_duplicates()
+    comp = {(s, u): component_of(s, u) for s, u in zip(pairs["service"], pairs["usage_type"])}
+    df["component"] = [comp[(s, u)] for s, u in zip(df["service"], df["usage_type"])]
+    out = df.groupby(["month", "account_id", "region", "service", "component", "price_basis"], as_index=False)[
         ["spend_usd", "billed_without_list_usd"]].sum()
     out["bucket"] = out["service"].map(bucket_of)
+    for svc in SERVICE_COMPONENTS:
+        mix = out[out["service"] == svc].groupby("component")["spend_usd"].sum()
+        if mix.sum() > 0:
+            log.info("%s by component: %s", svc, ", ".join(f"{c} {100 * v / mix.sum():.0f}%" for c, v in
+                                                          mix.sort_values(ascending=False).items()))
     top = out[out["bucket"] == "Other"].groupby("service")["spend_usd"].sum().nlargest(15)
     log.info("Largest Other services: %s", ", ".join(top.index))
-    return out[["month", "account_id", "region", "service", "bucket", "spend_usd", "price_basis", "billed_without_list_usd"]]
+    return out[["month", "account_id", "region", "service", "component", "bucket", "spend_usd", "price_basis",
+                "billed_without_list_usd"]]
 
 
 # ---------------------------------------------------------------------------
@@ -629,6 +948,8 @@ class Settings:
     min_improvement: float = 0.20
     max_calibration_wape: float = 0.10
     prior_strength: float = 1.0
+    components: bool = True      # EC2 and S3 split into usage components, when spend.csv has them
+    cross_bucket: bool = True    # EC2 volumes, transfer and NAT also get a coefficient in the Other bucket
 
 
 @dataclass
@@ -638,7 +959,8 @@ class Dataset:
     bucket: np.ndarray       # carbon bucket per row
     ridx: np.ndarray         # Region index per row
     account: np.ndarray      # account id per row
-    row_spend: np.ndarray    # total spend per row
+    row_spend: np.ndarray    # spend per row on the bucket's own services (cross-bucket copies left out)
+    row_total: np.ndarray    # all spend per row, copies included
     regions: list
     features: list
     feature_bucket: list
@@ -649,11 +971,12 @@ class Dataset:
     model_version: str
     price_basis: str
     info: dict
+    service_mix: dict | None = None  # service -> {component feature: share of its spend}
 
 
 def load_csvs(data_dir: Path):
     carbon = pd.read_csv(data_dir / "carbon.csv", dtype={"account_id": str, "month": str, "model_version": str})
-    spend = pd.read_csv(data_dir / "spend.csv", dtype={"account_id": str, "month": str, "service": str})
+    spend = pd.read_csv(data_dir / "spend.csv", dtype={"account_id": str, "month": str, "service": str, "component": str})
     return carbon, spend
 
 
@@ -699,6 +1022,32 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     keep |= set(keep_services) & set(stats.index)
     spend["feature"] = np.where((spend["bucket"] != "Other") | spend["service"].isin(keep), spend["service"], LONG_TAIL)
 
+    # EC2 and S3 usage components; a small one joins its service's "other" component
+    if "component" not in spend or not cfg.components:
+        spend["component"] = ""
+    spend["component"] = spend["component"].fillna("").astype(str)
+    split = (spend["component"] != "") & (spend["bucket"] != "Other")
+    spend.loc[split, "feature"] = spend.loc[split, "service"] + ":" + spend.loc[split, "component"]
+    service_mix = {}
+    if split.any():
+        cst = spend[split].groupby(["service", "feature"]).agg(usd=("spend_usd", "sum"), n=("account_id", "nunique"))
+        cst["share"] = cst["usd"] / cst.groupby(level=0)["usd"].transform("sum")
+        small = [f for (s, f), r in cst.iterrows()
+                 if (r["share"] < cfg.coverage or r["n"] < cfg.min_accounts) and not f.endswith(":other")]
+        merge = spend["feature"].isin(small)
+        spend.loc[merge, "feature"] = spend.loc[merge, "service"] + ":other"
+        for svc, grp in spend[split].groupby("service"):
+            sh = grp.groupby("feature")["spend_usd"].sum()
+            service_mix[svc] = {f: round(float(v), 6) for f, v in (sh / sh.sum()).items()}
+        if cfg.cross_bucket:  # also offered to another bucket: the fit decides where their carbon is reported
+            copies = []
+            for f, b in CROSS_BUCKET.items():
+                part = spend[spend["feature"] == f].copy()
+                if len(part):
+                    part["bucket"], part["feature"] = b, f"{f}@{b}"
+                    copies.append(part)
+            spend = pd.concat([spend, *copies], ignore_index=True)
+
     fstats = spend.groupby(["bucket", "feature"]).agg(spend_usd=("spend_usd", "sum"), n_accounts=("account_id", "nunique"))
     fstats["share_of_bucket"] = fstats["spend_usd"] / fstats.groupby(level=0)["spend_usd"].transform("sum")
     fstats = fstats.reset_index()
@@ -710,9 +1059,9 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
 
     wide = spend.pivot_table(index=KEYS, columns="feature", values="spend_usd", aggfunc="sum", fill_value=0.0)
     wide = wide.reindex(columns=features, fill_value=0.0)
-    row_spend = wide.sum(axis=1)
+    row_total = wide.sum(axis=1)
     info = {"rows_with_spend": int(len(wide)), "list_price_share": round(list_share, 4)}
-    keep_rows = (row_spend >= cfg.min_spend).to_numpy()
+    keep_rows = (row_total >= cfg.min_spend).to_numpy()
     info["rows_below_min_spend"] = int((~keep_rows).sum())
     wide = wide[keep_rows]
 
@@ -747,13 +1096,15 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     regions = sorted(idx["region"].unique())
     rmap = {r: i for i, r in enumerate(regions)}
     info.update(rows_used=int(len(wide)), accounts=int(idx["account_id"].nunique()), regions=len(regions))
+    own_cols = [f for f in features if "@" not in f]
     return Dataset(
         X=wide.to_numpy(float),
         targets=targets,
         bucket=idx["bucket"].to_numpy(),
         ridx=idx["region"].map(rmap).to_numpy(int),
         account=idx["account_id"].to_numpy(),
-        row_spend=wide.sum(axis=1).to_numpy(float),
+        row_spend=wide[own_cols].sum(axis=1).to_numpy(float),
+        row_total=wide.sum(axis=1).to_numpy(float),
         regions=regions,
         features=features,
         feature_bucket=fstats["bucket"].tolist(),
@@ -764,6 +1115,7 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         model_version=version,
         price_basis=price_basis,
         info=info,
+        service_mix=service_mix,
     )
 
 
@@ -807,6 +1159,12 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
     k0 = float((free_spend * alpha0).sum() / total) if total > 0 else 1.0
     ec2_prior = np.where(fixed, 1.0, alpha0 / (k0 if k0 > 0 else 1.0))
     u = o = 0.0
+    # Sufficient statistics per Region, computed once: every step below needs only these
+    Gr, hr = np.zeros((n_regions, p, p)), np.zeros((n_regions, p))
+    for r in np.unique(ridx):
+        m = ridx == r
+        Xw = X[m] * w[m][:, None]
+        Gr[r], hr[r] = Xw.T @ X[m], Xw.T @ y[m]
     G = np.zeros((p, p))
     it = 0
     for it in range(1, max_iter + 1):
@@ -814,13 +1172,10 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
             u, o = _prior_offsets(alpha, beta, prior)
 
         # beta step: weighted NNLS with a per-service penalty
-        Z = X * alpha[ridx][:, None]
-        Zw = Z * w[:, None]
-        z = Z.sum(axis=1)
-        denom = float((w * z * z).sum())
-        beta0 = float((w * z * y).sum()) / denom if denom > 0 else 0.0
-        G = Zw.T @ Z
-        h = Zw.T @ y
+        G = np.einsum("r,rij->ij", alpha * alpha, Gr)
+        h = alpha @ hr
+        denom = float(G.sum())  # sum of w * (alpha * row spend)^2
+        beta0 = float(h.sum()) / denom if denom > 0 else 0.0
         diag = np.diag(G).copy()
         floor = 1e-6 * (diag.mean() if diag.mean() > 0 else 1.0)  # services absent from this sample
         lam = ridge * diag + floor  # relative ridge: proportional to each service's own information
@@ -839,9 +1194,8 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
         beta_new, _ = nnls(R, np.linalg.solve(R.T, hp), maxiter=50 * p)
 
         # alpha step: closed form per Region, shrunk towards its prior
-        uvec = X @ beta_new
-        num = np.bincount(ridx, weights=w * uvec * y, minlength=n_regions)
-        den = np.bincount(ridx, weights=w * uvec * uvec, minlength=n_regions)
+        num = hr @ beta_new
+        den = np.einsum("rij,i,j->r", Gr, beta_new, beta_new)
         kappa = alpha_shrink * float(np.median(den[den > 0])) if (den > 0).any() else 0.0
         a_target, kap = ec2_prior.copy(), np.full(n_regions, kappa)
         if prior is not None:
@@ -866,8 +1220,8 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
 
 
 def _weights(ds: Dataset, cfg: Settings):
-    delta = float(np.median(ds.row_spend)) if len(ds.row_spend) else 1.0
-    return 1.0 / np.power(ds.row_spend + delta, cfg.weight_power)
+    delta = float(np.median(ds.row_total)) if len(ds.row_total) else 1.0
+    return 1.0 / np.power(ds.row_total + delta, cfg.weight_power)
 
 
 def _alpha_init(ds: Dataset, y, mult):
@@ -1003,12 +1357,13 @@ def cross_validate(ds: Dataset, cfg: Settings, w, priors=None) -> dict:
     return out
 
 
-def calibration(ds: Dataset, fits: dict) -> dict:
+def calibration(ds: Dataset, fits: dict, buckets=("EC2", "S3")) -> dict:
+    """In-sample WAPE of account totals per bucket, total LBM."""
     rows = np.ones(len(ds.row_spend), bool)
     pred = sum(predict_rows(ds, a, b, rows) for a, b, _ in fits.values())
     actual = sum(ds.targets.values())
     out = {}
-    for b in ("EC2", "S3"):
+    for b in buckets:
         m = ds.bucket == b
         if m.any() and actual[m].sum() > 0:
             out[b] = account_wape(ds.account[m], actual[m], pred[m])
@@ -1163,6 +1518,7 @@ def run_fit(ds: Dataset, cfg: Settings, out_dir: Path, prior_doc: dict | None = 
         "feature_bucket": dict(zip(ds.features, ds.feature_bucket)),
         "feature_accounts": {f: int(fstats.loc[f, "n_accounts"]) for f in ds.features},
         "feature_global_only": dict(zip(ds.features, map(bool, ds.feature_global))),
+        "service_mix": ds.service_mix or {},
         "regions": ds.regions,
         "region_accounts": {r: int(n) for r, n in ds.region_accounts.items()},
         "low_confidence_features": low_conf,
@@ -1201,6 +1557,100 @@ def print_summary(ds: Dataset, validation: dict, cfg: Settings):
 
 
 # ---------------------------------------------------------------------------
+# Diagnose command
+# ---------------------------------------------------------------------------
+
+DIAGNOSE_SPECS = [  # label, EC2/S3 components, cross-bucket copies
+    ("whole services", False, False),
+    ("components", True, False),
+    ("components + EC2 extras in Other", True, True),
+]
+DIAGNOSE_POWERS = (1.0, 0.5, 0.0)
+
+
+def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
+    """Compare model specifications on the same data, quickly: one fit and one cross-validation each."""
+    from dataclasses import replace
+
+    pct = lambda x: "  n/a" if x is None or not np.isfinite(x) else f"{100 * x:4.0f}%"
+    lines = []
+    say = lines.append
+
+    base_cfg = replace(cfg, components=False, cross_bucket=False)
+    ds0 = prepare(carbon, spend, base_cfg)
+    say(f"Window {ds0.months[0]} to {ds0.months[-1]}, carbon model {ds0.model_version}: {ds0.info['accounts']} accounts, "
+        f"{ds0.info['regions']} Regions, {ds0.info['rows_used']} rows")
+
+    # 1. Carbon and spend by bucket, and by month
+    cm = carbon.assign(month=carbon["month"].astype(str).str[:7])
+    cm = cm[cm["month"].isin(ds0.months) & (cm["model_version"].fillna("").astype(str) == ds0.model_version)]
+    sm = spend.assign(month=spend["month"].astype(str).str[:7], bucket=spend["service"].map(bucket_of))
+    sm = sm[sm["month"].isin(ds0.months)]
+    kg = cm.pivot_table(index="month", columns="bucket", values="total_lbm_kg", aggfunc="sum").reindex(columns=BUCKETS)
+    usd = sm.pivot_table(index="month", columns="bucket", values="spend_usd", aggfunc="sum").reindex(columns=BUCKETS)
+    say("\n1. Carbon (total LBM) and list-price spend by bucket")
+    say(f"   {'bucket':<11}{'tCO2e':>9}{'share':>7}{'list $k':>10}{'share':>7}{'kg/$':>8}")
+    for b in BUCKETS:
+        t, d = kg[b].sum() / 1000, usd[b].sum() / 1000
+        say(f"   {b:<11}{t:9.0f}{pct(t / max(kg.sum().sum() / 1000, 1e-12)):>7}{d:10.0f}"
+            f"{pct(d / max(usd.sum().sum() / 1000, 1e-12)):>7}{(t / d if d else float('nan')):8.3f}")
+    say(f"   kg/$ by month: {'month':<8}" + "".join(f"{b:>11}" for b in BUCKETS))
+    for mth in kg.index:
+        say(f"   {'':15}{mth:<8}" + "".join(f"{(kg.loc[mth, b] / usd.loc[mth, b]) if usd.loc[mth, b] else float('nan'):11.3f}"
+                                         for b in BUCKETS))
+    for svc in SERVICE_COMPONENTS:
+        if "component" in sm:
+            mix = sm[sm["service"] == svc].groupby(sm["component"].fillna(""))["spend_usd"].sum()
+            if mix.sum() > 0 and (mix.index != "").any():
+                say(f"   {svc} spend by component: " + ", ".join(
+                    f"{c or '?'} {100 * v / mix.sum():.0f}%" for c, v in mix.sort_values(ascending=False).items()))
+
+    # 2. The same data fitted several ways
+    say("\n2. Fit options (in-sample WAPE of account totals; holdout = Other bucket on held-out accounts)")
+    say(f"   {'features':<34}{'weights':>8}{'EC2':>7}{'S3':>7}{'Other':>7}{'holdout':>9}{'baseline':>9}{'gain':>7}")
+    results, has_components = [], "component" in spend and spend["component"].fillna("").ne("").any()
+    for label, comp, cross in DIAGNOSE_SPECS:
+        if comp and not has_components:
+            say(f"   {label:<34} skipped: spend.csv has no component column (rerun pull)")
+            continue
+        for power in DIAGNOSE_POWERS:
+            c = replace(cfg, components=comp, cross_bucket=cross, weight_power=power, bootstrap=0)
+            ds = ds0 if not comp else prepare(carbon, spend, c)
+            w = _weights(ds, c)
+            full = np.ones(len(ds.row_spend))
+            fits = {g: fit_group(ds, y, w, full, c) for g, y in ds.targets.items()}
+            cal = calibration(ds, fits, ("EC2", "S3", "Other"))
+            cv = cross_validate(ds, c, w)["total_lbm"]
+            results.append((label, power, ds, fits, cv))
+            say(f"   {label:<34}{power:8.1f}{pct(cal.get('EC2')):>7}{pct(cal.get('S3')):>7}{pct(cal.get('Other')):>7}"
+                f"{pct(cv['other_wape_model']):>9}{pct(cv['other_wape_baseline']):>9}{pct(cv['improvement']):>7}")
+            log.info("Diagnose: %s, weight power %.1f done", label, power)
+
+    # 3. Coefficients of the option that does best on held-out accounts
+    label, power, ds, fits, cv = max(results, key=lambda r: r[4]["improvement"] if np.isfinite(r[4]["improvement"]) else -1e9)
+    say(f"\n3. Coefficients, best option: {label}, weights {power:.1f} (kg per list-price $, at alpha = 1)")
+    say(f"   {'feature':<36}{'bucket':<11}{'share':>7}{'accts':>7}{'scope2':>9}{'s1+3':>9}{'total':>9}")
+    fst = ds.feature_stats.set_index("feature")
+    order = [f for f in ds.features if bucket_of(f) != "Other" or f == LONG_TAIL]
+    order += sorted([f for f in ds.features if bucket_of(f) == "Other" and f != LONG_TAIL],
+                    key=lambda f: -fst.loc[f, "spend_usd"])[:20]
+    for f in order:
+        j = ds.features.index(f)
+        betas = {g: fits[g][1][j] for g in fits}
+        b2, b13 = betas.get("scope2_lbm", float("nan")), betas.get("scope1_3_lbm", float("nan"))
+        say(f"   {f:<36}{ds.feature_bucket[j]:<11}{pct(fst.loc[f, 'share_of_bucket']):>7}{int(fst.loc[f, 'n_accounts']):7d}"
+            f"{b2:9.4f}{b13:9.4f}{sum(betas.values()):9.4f}")
+    tail = sm[(sm["bucket"] == "Other") & ~sm["service"].isin(ds.features)].groupby("service")["spend_usd"].sum()
+    if tail.sum() > 0:
+        say("   LONG_TAIL holds: " + ", ".join(f"{s} {100 * v / tail.sum():.0f}%" for s, v in tail.nlargest(10).items()))
+    rs = pd.Series(ds.row_spend).groupby(ds.ridx).sum().sort_values(ascending=False)
+    say("   Region multipliers (scope2 / s1+3), largest Regions: " + ", ".join(
+        f"{ds.regions[r]} {fits['scope2_lbm'][0][r]:.2f}/{fits['scope1_3_lbm'][0][r]:.2f}"
+        for r in rs.index[:10] if "scope2_lbm" in fits and "scope1_3_lbm" in fits))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Predict command
 # ---------------------------------------------------------------------------
 
@@ -1217,33 +1667,50 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
             warned.add(msg)
             log.warning(msg)
 
+    mixes = model.get("service_mix", {})
+    bases = {feature_base(f) for f in feats}
+
     for _, line in project.iterrows():
         region, service = norm_region(line["region"]), str(line["service"]).strip()
         spend = float(line["monthly_spend_usd"])
-        bucket = bucket_of(service)
         row = {"region": region, "service": service, "monthly_spend_usd": spend}
-        totals, source = None, ""
+        if service in mixes and service not in bases:  # a whole service, fitted as components
+            parts = list(mixes[service].items())
+            warn(f"'{service}' split by your own mix of components ({', '.join(c for c, _ in parts)}); "
+                 "give those lines instead for a closer estimate")
+        else:
+            parts = [(service, 1.0)]
+        totals, sources, line_features = None, set(), set()
         for g, p in model["groups"].items():
             nd = len(p["beta_draws"])
-            if service in feats:
-                j = feats[service]
-                b = p["beta"][j]
-                bd = np.array([d[j] for d in p["beta_draws"]], float)
-                source = "own"
-            elif service in p.get("prior_only_services", {}):
-                q = p["prior_only_services"][service]
-                b, bd = q["beta"], q["beta"] * np.exp(rng.normal(0, q["log_sd"], nd))
-                source = "pooled"
-                warn(f"'{service}': no data of your own, using the pooled coefficient")
-            elif bucket == "Other" and LONG_TAIL in feats:
-                j = feats[LONG_TAIL]
-                b = p["beta"][j]
-                bd = np.array([d[j] for d in p["beta_draws"]], float)
-                source = "long tail"
-                warn(f"'{service}' has no coefficient of its own; using {LONG_TAIL}")
-            else:
-                known = [f for f in model["features"] if model["feature_bucket"][f] == bucket]
-                raise SystemExit(f"Unknown service '{service}' for bucket {bucket}; use one of {known}")
+            pooled = p.get("prior_only_services", {})
+            b, bd = 0.0, np.zeros(nd)
+            for base, weight in parts:
+                own = [f for f in feats if feature_base(f) == base]  # one per bucket it is reported in
+                extra = [s for s in pooled if feature_base(s) == base and s not in feats]
+                used = own
+                if not own and not extra:
+                    if bucket_of(base) == "Other" and LONG_TAIL in feats:
+                        used = [LONG_TAIL]
+                        sources.add("long tail")
+                        warn(f"'{base}' has no coefficient of its own; using {LONG_TAIL}")
+                    else:
+                        bucket = bucket_of(base)
+                        known = sorted({feature_base(f) for f in feats if model["feature_bucket"][f] == bucket}
+                                       | set(s for s in mixes if bucket_of(s) == bucket))
+                        raise SystemExit(f"Unknown service '{base}' for bucket {bucket}; use one of {known}")
+                for f in used:
+                    j = feats[f]
+                    b += weight * p["beta"][j]
+                    bd = bd + weight * np.array([d[j] for d in p["beta_draws"]], float)
+                    line_features.add(f)
+                    sources.add("own" if f != LONG_TAIL else "long tail")
+                for s in extra:
+                    q = pooled[s]
+                    b += weight * q["beta"]
+                    bd = bd + weight * q["beta"] * np.exp(rng.normal(0, q["log_sd"], nd))
+                    sources.add("pooled")
+                    warn(f"'{s}': no data of your own, using the pooled coefficient")
             r = regs.get(region)
             if r is not None and p["alpha"][r] is not None:
                 a = p["alpha"][r]
@@ -1259,8 +1726,8 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
             if nd:
                 totals = ad * bd * spend if totals is None else totals + ad * bd * spend
         row["total_kg"] = sum(row[f"{g}_kg"] for g in model["groups"])
-        row["source"] = source
-        row["low_confidence"] = service in low_conf
+        row["source"] = " + ".join(s for s in ("own", "pooled", "long tail") if s in sources)
+        row["low_confidence"] = bool(line_features & low_conf)
         row["_draws"] = totals
         rows.append(row)
 
@@ -1748,6 +2215,8 @@ def main(argv=None):
                     help="ce: Cost Explorer usage priced with the public Price List (default); focus: a FOCUS table")
     pp.add_argument("--price-cache", type=Path, default=Path.home() / ".cache" / "aws-carbon-intensity-pool" / "prices.json",
                     help="where public prices are cached between runs")
+    pp.add_argument("--workers", type=int, default=4, help="Cost Explorer services queried in parallel")
+    pp.add_argument("--fresh", action="store_true", help="discard the saved progress of an earlier pull and start over")
     pp.add_argument("--focus-table", help="FOCUS table, e.g. catalog.schema.table (with --source focus)")
     pp.add_argument("--engine", choices=["databricks", "athena"], default="databricks", help="with --source focus")
     pp.add_argument("--athena-database")
@@ -1758,27 +2227,38 @@ def main(argv=None):
     pp.add_argument("--profile", help="AWS profile of the management (payer) account")
     pp.add_argument("--skip-carbon", action="store_true", help="refresh spend only")
 
+    def fit_settings_args(sp):
+        d = Settings()
+        sp.add_argument("--data", default="data", type=Path, help="folder holding carbon.csv and spend.csv")
+        sp.add_argument("--model-version", help="carbon model version to train on (default: latest)")
+        sp.add_argument("--months", type=int, default=d.months, help="last N months used (0 = all)")
+        sp.add_argument("--coverage", type=float, default=d.coverage, help="minimum share of Other spend for an own coefficient")
+        sp.add_argument("--min-accounts", type=int, default=d.min_accounts)
+        sp.add_argument("--min-spend", type=float, default=d.min_spend, help="drop account-Region-months below this USD")
+        sp.add_argument("--ridge", type=float, default=d.ridge)
+        sp.add_argument("--alpha-shrink", type=float, default=d.alpha_shrink)
+        sp.add_argument("--weight-power", type=float, default=d.weight_power,
+                        help="0 = plain least squares (large rows count most), 1 = every row counts alike")
+        sp.add_argument("--no-components", dest="components", action="store_false",
+                        help="fit EC2 and S3 as whole services, not by usage component")
+        sp.add_argument("--no-cross-bucket", dest="cross_bucket", action="store_false",
+                        help="no Other-bucket coefficient for EC2 volumes, snapshots, NAT and transfer")
+        sp.add_argument("--folds", type=int, default=d.folds)
+        sp.add_argument("--bootstrap", type=int, default=d.bootstrap)
+        sp.add_argument("--seed", type=int, default=d.seed)
+        sp.add_argument("--min-improvement", type=float, default=d.min_improvement)
+        sp.add_argument("--max-calibration-wape", type=float, default=d.max_calibration_wape)
+        sp.add_argument("--prior-strength", type=float, default=d.prior_strength,
+                        help="weight of the pooled prior: 1 = as estimated, 0.5 = half, 0 = ignore")
+
     pf = sub.add_parser("fit", help="fit and validate the model")
-    pf.add_argument("--data", default="data", type=Path, help="folder holding carbon.csv and spend.csv")
+    fit_settings_args(pf)
     pf.add_argument("--out", default="model", type=Path)
     pf.add_argument("--prior", type=Path, help="pooled prior.json")
     pf.add_argument("--self", dest="self_id", help="your contributor id, to leave your own data out of the prior")
-    d = Settings()
-    pf.add_argument("--model-version", help="carbon model version to train on (default: latest)")
-    pf.add_argument("--months", type=int, default=d.months, help="last N months used (0 = all)")
-    pf.add_argument("--coverage", type=float, default=d.coverage, help="minimum share of Other spend for an own coefficient")
-    pf.add_argument("--min-accounts", type=int, default=d.min_accounts)
-    pf.add_argument("--min-spend", type=float, default=d.min_spend, help="drop account-Region-months below this USD")
-    pf.add_argument("--ridge", type=float, default=d.ridge)
-    pf.add_argument("--alpha-shrink", type=float, default=d.alpha_shrink)
-    pf.add_argument("--weight-power", type=float, default=d.weight_power, help="0 = plain least squares, 1 = variance proportional to spend")
-    pf.add_argument("--folds", type=int, default=d.folds)
-    pf.add_argument("--bootstrap", type=int, default=d.bootstrap)
-    pf.add_argument("--seed", type=int, default=d.seed)
-    pf.add_argument("--min-improvement", type=float, default=d.min_improvement)
-    pf.add_argument("--max-calibration-wape", type=float, default=d.max_calibration_wape)
-    pf.add_argument("--prior-strength", type=float, default=d.prior_strength,
-                    help="weight of the pooled prior: 1 = as estimated, 0.5 = half, 0 = ignore")
+
+    pd_ = sub.add_parser("diagnose", help="compare fit options quickly on your data (no files written)")
+    fit_settings_args(pd_)
 
     pr = sub.add_parser("predict", help="estimate a project's monthly emissions")
     pr.add_argument("--model", default="model/model.json", type=Path)
@@ -1818,7 +2298,8 @@ def main(argv=None):
         if not args.skip_carbon:
             pull_carbon(session, args.start, args.end).to_csv(args.out / "carbon.csv", index=False)
         if args.source == "ce":
-            spend = pull_spend_ce(session, args.start, args.end, args.price_cache)
+            spend = pull_spend_ce(session, args.start, args.end, args.price_cache,
+                                  args.out / "checkpoint", args.workers, args.fresh, args.out / "unpriced.csv")
         else:
             if not args.focus_table:
                 raise SystemExit("--focus-table is required with --source focus")
@@ -1838,6 +2319,9 @@ def main(argv=None):
         validation = run_fit(ds, cfg, args.out, prior_doc, args.self_id)
         print_summary(ds, validation, cfg)
         print(f"Model and reports written to {args.out}/")
+
+    elif args.cmd == "diagnose":
+        print(diagnose(*load_csvs(args.data), _fit_settings(args)))
 
     elif args.cmd == "predict":
         model = json.loads(args.model.read_text())

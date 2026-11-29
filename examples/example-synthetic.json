@@ -179,7 +179,7 @@
       }
     }
   },
-  "script_version": "0.2.0",
+  "script_version": "0.3.0",
   "window": {
     "end": "2026-10",
     "months": 12,

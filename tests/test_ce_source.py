@@ -3,6 +3,7 @@ import json
 import sys
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 boto3 = pytest.importorskip("boto3")
@@ -21,9 +22,24 @@ class FakeSession:
         kw = dict(region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="y")
         self.clients = {name: boto3.Session(**kw).client(name) for name in ("ce", "pricing")}
         self.stubs = {name: Stubber(c) for name, c in self.clients.items()}
+        self.clients["ce"].meta.events.register("provide-client-params.ce", _reject_nested_filters)
 
     def client(self, name, **_):
         return self.clients[name]
+
+
+def _reject_nested_filters(params, **_):
+    """Cost Explorer refuses And/Or inside And/Or; botocore's model does not say so."""
+    flt = params.get("Filter") or {}
+    for op in ("And", "Or"):
+        for sub in flt.get(op, []):
+            assert not ({"And", "Or"} & set(sub)), f"nested {op} filter: {flt}"
+
+
+def test_filters_are_flat():
+    a, b, c = m._dim("REGION", ["x"]), m._dim("SERVICE", ["y"]), m._dim("USAGE_TYPE", ["z"])
+    assert m._and(m._and(a, b), c) == {"And": [a, b, c]}
+    assert m._and(None, a) == a
 
 
 def dims(values):
@@ -46,65 +62,76 @@ def product(ut, *tiers):
                        "terms": {"OnDemand": {"T1": {"priceDimensions": dims_}}}})
 
 
+def price_list(*items):
+    return {"FormatVersion": "aws_v1", "PriceList": list(items)}
+
+
+def stub_service_codes(pr, names):
+    """DescribeServices, then GetAttributeValues(servicename) for each code, in order."""
+    pr.add_response("describe_services", {"FormatVersion": "aws_v1", "Services": [
+        {"ServiceCode": code, "AttributeNames": ["servicename", "usagetype"]} for code in names]})
+    for code, name in names.items():
+        pr.add_response("get_attribute_values", {"AttributeValues": [{"Value": name}]})
+
+
 def test_usage_is_valued_at_public_prices(tmp_path):
     s = FakeSession()
     ce, pr = s.stubs["ce"], s.stubs["pricing"]
     ce.add_response("get_dimension_values", dims(["Usage", "DiscountedUsage", "SavingsPlanCoveredUsage", "Tax", "Credit"]))
-    ce.add_response("get_dimension_values", dims(["AmazonEC2", "AmazonRDS", "AmazonCloudFront", "AWSSupportBusiness"]))
+    ce.add_response("get_dimension_values", dims(["Amazon Elastic Compute Cloud - Compute", "EC2 - Other",
+                                                  "Amazon Relational Database Service", "Amazon CloudFront",
+                                                  "AWS Support (Business)", "AWS Countdown", "Brand New Service"]))
+    stub_service_codes(pr, {"AmazonEC2": "Amazon Elastic Compute Cloud", "AmazonRDS": "Amazon Relational Database Service",
+                            "AmazonCloudFront": "Amazon CloudFront", "AWSDataTransfer": "AWS Data Transfer"})
     ce.add_response("get_dimension_values", dims(["eu-west-3", "global"]))
     ce.add_response("get_dimension_values", dims(["EUW3-BoxUsage:m5.large", "EUW3-SpotUsage:m5.large",
-                                                  "EUW3-EBS:VolumeUsage.gp3", "EUW3-InstanceUsage:db.r5.large", "EUW3-Mystery"]))
+                                                  "EUW3-EBS:VolumeUsage.gp3", "EUW3-DataTransfer-Regional-Bytes",
+                                                  "EUW3-InstanceUsage:db.r5.large", "EUW3-Mystery", "EUW3-NewThing"]))
     ce.add_response("get_dimension_values", dims(["EU-DataTransfer-Out-Bytes"]))
-    ce.add_response("get_cost_and_usage", groups([("EU-DataTransfer-Out-Bytes", 1000, 70)]))          # AmazonCloudFront
-    ce.add_response("get_cost_and_usage", groups([("EUW3-BoxUsage:m5.large", 720, 60),                # AmazonEC2
-                                                  ("EUW3-SpotUsage:m5.large", 100, 3),
-                                                  ("EUW3-EBS:VolumeUsage.gp3", 500, 40),
+    # one GetCostAndUsage per service name, in sorted order; Support is skipped
+    ce.add_response("get_cost_and_usage", groups([("EU-DataTransfer-Out-Bytes", 1000, 70)]))          # Amazon CloudFront
+    ce.add_response("get_cost_and_usage", groups([("EUW3-BoxUsage:m5.large", 720, 60),                # EC2 - Compute
+                                                  ("EUW3-SpotUsage:m5.large", 100, 3)]))
+    ce.add_response("get_cost_and_usage", groups([("EUW3-InstanceUsage:db.r5.large", 720, 0)]))       # RDS, RI-covered
+    ce.add_response("get_cost_and_usage", groups([("EUW3-NewThing", 4, 12)]))                         # Brand New Service
+    ce.add_response("get_cost_and_usage", groups([("EUW3-EBS:VolumeUsage.gp3", 500, 40),              # EC2 - Other
+                                                  ("EUW3-DataTransfer-Regional-Bytes", 2000, 15),
                                                   ("EUW3-Mystery", 10, 5)]))
-    ce.add_response("get_cost_and_usage", groups([("EUW3-InstanceUsage:db.r5.large", 720, 0)]))       # AmazonRDS, RI-covered
-    pr.add_response("get_products", {"FormatVersion": "aws_v1", "PriceList": [
-        product("EU-DataTransfer-Out-Bytes", (0, 0), (1, 0.085), (10240, 0.08))]})                  # free tier, then paid
-    pr.add_response("get_products", {"FormatVersion": "aws_v1", "PriceList": [
-        product("EUW3-BoxUsage:m5.large", (0, 0.112)),                                               # Linux
-        product("EUW3-BoxUsage:m5.large", (0, 0.204)),                                               # Windows (license)
-        product("EUW3-EBS:VolumeUsage.gp3", (0, 0.0928))]})
-    pr.add_response("get_products", {"FormatVersion": "aws_v1", "PriceList": [
-        product("EUW3-InstanceUsage:db.r5.large", (0, 0.28)),                                        # MySQL
-        product("EUW3-InstanceUsage:db.r5.large", (0, 0.53))]})                                      # Oracle, license included
+    # Price List: one request per service code, in sorted order, then the data transfer fallback
+    pr.add_response("get_products", price_list(product("EU-DataTransfer-Out-Bytes", (0, 0), (1, 0.085), (10240, 0.08))))
+    pr.add_response("get_products", price_list(product("EUW3-BoxUsage:m5.large", (0, 0.112)),         # Linux
+                                               product("EUW3-BoxUsage:m5.large", (0, 0.204)),         # Windows
+                                               product("EUW3-EBS:VolumeUsage.gp3", (0, 0.0928))))
+    pr.add_response("get_products", price_list(product("EUW3-InstanceUsage:db.r5.large", (0, 0.28)),  # MySQL
+                                               product("EUW3-InstanceUsage:db.r5.large", (0, 0.53)))) # Oracle
+    pr.add_response("get_products", price_list(product("EUW3-DataTransfer-Regional-Bytes", (0, 0.01))))
     ce.activate()
     pr.activate()
 
-    out = m.pull_spend_ce(s, "2026-09", "2026-09", tmp_path / "prices.json")
+    out = m.pull_spend_ce(s, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1)
     ce.assert_no_pending_responses()
     pr.assert_no_pending_responses()
 
     by = out.groupby(["service", "price_basis"])["spend_usd"].sum()
     assert by[("AmazonCloudFront", "list")] == pytest.approx(1000 * 0.085)  # first paid tier
-    # Linux price for on-demand and Spot (Spot priced as on-demand), plus EBS
-    assert by[("AmazonEC2", "list")] == pytest.approx(720 * 0.112 + 100 * 0.112 + 500 * 0.0928)
+    # both EC2 service names map to AmazonEC2; Spot priced as on-demand Linux; data transfer via AWSDataTransfer
+    assert by[("AmazonEC2", "list")] == pytest.approx(720 * 0.112 + 100 * 0.112 + 500 * 0.0928 + 2000 * 0.01)
     assert by[("AmazonEC2", "billed")] == pytest.approx(5)  # no public price: billed cost, reported
     assert by[("AmazonRDS", "list")] == pytest.approx(720 * 0.28)  # RI-covered usage at the license-free price
-    assert "AWSSupportBusiness" not in set(out["service"])
+    assert by[("Brand New Service", "billed")] == pytest.approx(12)  # no Price List code: billed cost kept
+    assert not any("Support" in x or "Countdown" in x for x in out["service"])
     assert set(out.loc[out["service"] == "AmazonCloudFront", "region"]) == {"global"}
     assert set(out.loc[out["service"] == "AmazonEC2", "bucket"]) == {"EC2"}
+    comp = out[out["service"] == "AmazonEC2"].groupby("component")["spend_usd"].sum()
+    assert comp["compute"] == pytest.approx(820 * 0.112) and comp["ebs"] == pytest.approx(500 * 0.0928)
+    assert comp["transfer"] == pytest.approx(2000 * 0.01) and comp["other"] == pytest.approx(5)  # EUW3-Mystery
+    assert set(out.loc[out["service"] == "AmazonRDS", "component"]) == {""}
 
     cached = json.loads((tmp_path / "prices.json").read_text())
-    assert cached["AmazonEC2|EUW3-SpotUsage:m5.large"] == pytest.approx(0.112)
+    assert cached["AmazonEC2|EUW3-SpotUsage:m5.large"] is None  # lookups by name: Spot has no price of its own
+    assert cached["AmazonEC2|EUW3-BoxUsage:m5.large"] == pytest.approx(0.112)
     assert cached["AmazonEC2|EUW3-Mystery"] is None
-
-
-def test_list_share_decides_exportability(tmp_path):
-    carbon, spend = m.load_csvs(*[_tiny_dataset(tmp_path)])
-    ds = m.prepare(carbon, spend, m.Settings(months=None, min_spend=0))
-    assert ds.price_basis == "list" and ds.info["list_price_share"] >= 0.95
-    spend.loc[spend.index[:len(spend) // 5], "price_basis"] = "billed"
-    ds = m.prepare(carbon, spend, m.Settings(months=None, min_spend=0))
-    assert ds.price_basis == "partial-list"
-
-
-def _tiny_dataset(tmp_path):
-    d = tmp_path / "tiny"
-    m.simulate(d, n_companies=1, n_accounts=30, n_months=6, seed=1)
-    return d
+    assert json.loads((tmp_path / "service_codes_v2.json").read_text())["relationaldatabaseservice"] == ["AmazonRDS"]
 
 
 def test_usage_type_in_several_regions_is_split_by_region(tmp_path):
@@ -112,19 +139,243 @@ def test_usage_type_in_several_regions_is_split_by_region(tmp_path):
     ce, pr = s.stubs["ce"], s.stubs["pricing"]
     ut = "DataTransfer-Regional-Bytes"
     ce.add_response("get_dimension_values", dims(["Usage"]))
-    ce.add_response("get_dimension_values", dims(["AmazonEC2"]))
+    ce.add_response("get_dimension_values", dims(["EC2 - Other"]))
+    stub_service_codes(pr, {"AmazonEC2": "Amazon Elastic Compute Cloud"})
     ce.add_response("get_dimension_values", dims(["eu-west-3", "us-east-1"]))
     ce.add_response("get_dimension_values", dims([ut]))
-    ce.add_response("get_dimension_values", dims([ut, "BoxUsage:m5.large"]))
-    ce.add_response("get_cost_and_usage", groups([(ut, 300, 3), ("BoxUsage:m5.large", 10, 1)]))
+    ce.add_response("get_dimension_values", dims([ut, "EBS:VolumeUsage.gp3"]))
+    ce.add_response("get_cost_and_usage", groups([(ut, 300, 3), ("EBS:VolumeUsage.gp3", 10, 1)]))
     ce.add_response("get_cost_and_usage", groups([(ut, 100, 1)]))  # eu-west-3 follow-up
     ce.add_response("get_cost_and_usage", groups([(ut, 200, 2)]))  # us-east-1 follow-up
-    pr.add_response("get_products", {"FormatVersion": "aws_v1", "PriceList": [
-        product("BoxUsage:m5.large", (0, 0.096)), product(ut, (0, 0.01))]})
+    pr.add_response("get_products", price_list(product("EBS:VolumeUsage.gp3", (0, 0.08)), product(ut, (0, 0.01))))
     ce.activate()
     pr.activate()
-    out = m.pull_spend_ce(s, "2026-09", "2026-09", tmp_path / "prices.json")
+    out = m.pull_spend_ce(s, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1)
     ce.assert_no_pending_responses()
+    pr.assert_no_pending_responses()
     by = out.groupby("region")["spend_usd"].sum()
     assert by["eu-west-3"] == pytest.approx(100 * 0.01)
-    assert by["us-east-1"] == pytest.approx(200 * 0.01 + 10 * 0.096)
+    assert by["us-east-1"] == pytest.approx(200 * 0.01 + 10 * 0.08)
+
+
+def test_carbon_pull_reads_the_api_response_shape():
+    from datetime import datetime, timezone
+
+    kw = dict(region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="y")
+    client = boto3.Session(**kw).client("sustainability")
+    stub = Stubber(client)
+
+    def result(service, value):
+        return {"TimePeriod": {"Start": datetime(2026, 9, 1, tzinfo=timezone.utc),
+                               "End": datetime(2026, 10, 1, tzinfo=timezone.utc)},
+                "DimensionsValues": {"USAGE_ACCOUNT_ID": ACCOUNT, "REGION": "eu-west-3", "SERVICE": service},
+                "ModelVersion": "v3.0.1",
+                "EmissionsValues": {t: {"Value": value, "Unit": "MTCO2e"} for t in m.EMISSION_TYPES}}
+
+    stub.add_response("get_estimated_carbon_emissions", {"Results": [result("AmazonEC2", 0.002)], "NextToken": "n"})
+    stub.add_response("get_estimated_carbon_emissions", {"Results": [result("AmazonRDS", 0.001), result("Other", 0.001)]})
+    stub.activate()
+    session = type("S", (), {"client": lambda self, name, **_: client})()
+    out = m.pull_carbon(session, "2026-09", "2026-09")
+    stub.assert_no_pending_responses()
+    assert set(out["month"]) == {"2026-09"}
+    by = out.set_index("bucket")["total_lbm_kg"]
+    assert by["EC2"] == pytest.approx(2.0) and by["Other"] == pytest.approx(2.0)  # MTCO2e -> kg, RDS in Other
+
+
+def test_list_share_decides_exportability(tmp_path):
+    d = tmp_path / "tiny"
+    m.simulate(d, n_companies=1, n_accounts=30, n_months=6, seed=1)
+    carbon, spend = m.load_csvs(d)
+    ds = m.prepare(carbon, spend, m.Settings(months=None, min_spend=0))
+    assert ds.price_basis == "list" and ds.info["list_price_share"] >= 0.95
+    spend.loc[spend.index[:len(spend) // 5], "price_basis"] = "billed"
+    ds = m.prepare(carbon, spend, m.Settings(months=None, min_spend=0))
+    assert ds.price_basis == "partial-list"
+
+
+def test_an_interrupted_pull_resumes_where_it_stopped(tmp_path):
+    from botocore.exceptions import ClientError
+
+    services = {"Amazon CloudFront": "AmazonCloudFront", "EC2 - Other": "AmazonEC2"}
+
+    def discovery(s):
+        ce, pr = s.stubs["ce"], s.stubs["pricing"]
+        ce.add_response("get_dimension_values", dims(["Usage"]))
+        ce.add_response("get_dimension_values", dims(list(services)))
+        stub_service_codes(pr, {"AmazonCloudFront": "Amazon CloudFront", "AmazonEC2": "Amazon Elastic Compute Cloud"})
+        ce.add_response("get_dimension_values", dims(["eu-west-3", "global"]))
+        ce.add_response("get_dimension_values", dims(["EUW3-EBS:VolumeUsage.gp3"]))
+        ce.add_response("get_dimension_values", dims(["EU-DataTransfer-Out-Bytes", "Invalidations"]))
+
+    # First run: CloudFront's first page arrives, then the session dies on its second page
+    first = FakeSession()
+    discovery(first)
+    page1 = groups([("EU-DataTransfer-Out-Bytes", 1000, 70)])
+    page1["NextPageToken"] = "t1"
+    first.stubs["ce"].add_response("get_cost_and_usage", page1)
+    first.stubs["ce"].add_client_error("get_cost_and_usage", service_error_code="AccessDeniedException",
+                                       service_message="session ended", http_status_code=400)
+    first.stubs["ce"].activate()
+    first.stubs["pricing"].activate()
+    with pytest.raises(ClientError):
+        m.pull_spend_ce(first, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1)
+
+    # Second run: no discovery call is repeated; CloudFront continues from its saved page token
+    second = FakeSession()
+    ce, pr = second.stubs["ce"], second.stubs["pricing"]
+    base = m._and(m._dim("RECORD_TYPE", ["Usage"]), m._dim("BILLING_ENTITY", ["AWS"]))
+    expected = {"TimePeriod": TP, "Granularity": "MONTHLY", "Metrics": m.CE_METRICS,
+                "Filter": m._and(base, m._dim("SERVICE", ["Amazon CloudFront"])),
+                "GroupBy": [{"Type": "DIMENSION", "Key": "LINKED_ACCOUNT"}, {"Type": "DIMENSION", "Key": "USAGE_TYPE"}],
+                "NextPageToken": "t1"}
+    ce.add_response("get_cost_and_usage", groups([("Invalidations", 50, 0.25)]), expected)
+    ce.add_response("get_cost_and_usage", groups([("EUW3-EBS:VolumeUsage.gp3", 500, 40)]))
+    pr.add_response("get_products", price_list(product("EU-DataTransfer-Out-Bytes", (0, 0.085)),
+                                               product("Invalidations", (0, 0.005))))
+    pr.add_response("get_products", price_list(product("EUW3-EBS:VolumeUsage.gp3", (0, 0.0928))))
+    ce.activate()
+    pr.activate()
+    out = m.pull_spend_ce(second, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1)
+    ce.assert_no_pending_responses()
+    pr.assert_no_pending_responses()
+    by = out.groupby("service")["spend_usd"].sum()
+    assert by["AmazonCloudFront"] == pytest.approx(1000 * 0.085 + 50 * 0.005)  # both pages, none twice
+    assert by["AmazonEC2"] == pytest.approx(500 * 0.0928)
+
+    # Third run, after an update to the script: a finished pull is rebuilt without any AWS request
+    third = FakeSession()
+    third.stubs["ce"].activate()
+    third.stubs["pricing"].activate()  # no responses queued: any request would fail the test
+    again = m.pull_spend_ce(third, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1)
+    pd.testing.assert_frame_equal(again, out)
+
+
+def test_a_checkpoint_for_another_window_is_refused(tmp_path):
+    m.Checkpoint(tmp_path / "ck", {"start": "2026-01", "end": "2026-06"})
+    with pytest.raises(SystemExit):
+        m.Checkpoint(tmp_path / "ck", {"start": "2025-11", "end": "2026-10"})
+    m.Checkpoint(tmp_path / "ck", {"start": "2025-11", "end": "2026-10"}, fresh=True)  # --fresh starts over
+
+
+class PricingSession:
+    def __init__(self):
+        kw = dict(region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="y")
+        self.pricing = boto3.Session(**kw).client("pricing")
+        self.stub = Stubber(self.pricing)
+        self.values = []
+        self.pricing.meta.events.register("provide-client-params.pricing.GetProducts", self._check)
+
+    def _check(self, params, **_):
+        for f in params.get("Filters", []):
+            assert len(f["Value"]) <= 1024, f"filter value of {len(f['Value'])} characters"
+            self.values.append((params["ServiceCode"], f["Value"]))
+
+    def client(self, name, **_):
+        return self.pricing
+
+
+def test_gaps_from_a_real_pull_find_their_prices(tmp_path):
+    """The usage types a large organization's first pull could not price."""
+    s = PricingSession()
+    wanted = {"AmazonEC2": {"EU-ReservedHostUsage:u-6tb1"},
+              "AmazonEKS": {"EUW3-Fargate-vCPU-Hours:perCPU", "EUC1-AmazonEKS-Hours:perCluster"},
+              "AmazonInspector": {"EU-container-image-re-scan"},
+              "awswaf": {"Global-ShieldProtected-AMR-BotControl-Request"}}
+    candidates = {"AmazonInspector": ["AmazonInspector", "AmazonInspectorV2"]}
+    # round 1, the services' own codes, sorted
+    s.stub.add_response("get_products", price_list(product("EU-HostUsage:u-6tb1", (0, 54.6))))
+    s.stub.add_response("get_products", price_list(product("EUC1-AmazonEKS-Hours:perCluster", (0, 0.10))))
+    s.stub.add_response("get_products", price_list())
+    s.stub.add_response("get_products", price_list(product("Global-AMR-BotControl-Request", (0, 0.00001))))
+    # round 2, for what is still unpriced: Fargate under ECS, Inspector under its V2 code
+    s.stub.add_response("get_products", price_list(product("EUW3-Fargate-vCPU-Hours:perCPU", (0, 0.04656))))
+    s.stub.add_response("get_products", price_list(product("EU-container-image-re-scan", (0, 0.01))))
+    s.stub.activate()
+    prices = m.public_prices(s, wanted, candidates, tmp_path / "prices.json")
+    s.stub.assert_no_pending_responses()
+    assert [c for c, _ in s.values] == ["AmazonEC2", "AmazonEKS", "AmazonInspector", "awswaf",
+                                        "AmazonECS", "AmazonInspectorV2"]
+    assert prices[("AmazonEC2", "EU-ReservedHostUsage:u-6tb1")] == pytest.approx(54.6)
+    assert prices[("AmazonEKS", "EUC1-AmazonEKS-Hours:perCluster")] == pytest.approx(0.10)
+    assert prices[("AmazonEKS", "EUW3-Fargate-vCPU-Hours:perCPU")] == pytest.approx(0.04656)
+    assert prices[("AmazonInspector", "EU-container-image-re-scan")] == pytest.approx(0.01)
+    assert prices[("awswaf", "Global-ShieldProtected-AMR-BotControl-Request")] == pytest.approx(0.00001)
+
+    again = PricingSession()  # everything is cached: no request at all
+    again.stub.activate()
+    assert m.public_prices(again, wanted, candidates, tmp_path / "prices.json") == prices
+
+
+def test_long_batches_are_split_and_a_failed_batch_is_retried(tmp_path):
+    from botocore.exceptions import ClientError  # noqa: F401
+
+    names = {f"EUW3-SomeLongUsageTypeName-{i:03d}:perGB-Month" for i in range(60)}
+    batches = list(m._value_batches(sorted(names)))
+    assert len(batches) >= 3 and all(len(",".join(b)) <= 1024 for b in batches)
+
+    first = PricingSession()
+    first.stub.add_response("get_products", price_list(*[product(n, (0, 0.5)) for n in batches[0]]))
+    first.stub.add_client_error("get_products", service_error_code="InvalidParameterException",
+                                service_message="transient", http_status_code=400)
+    for b in batches[2:]:
+        first.stub.add_response("get_products", price_list(*[product(n, (0, 0.5)) for n in b]))
+    first.stub.activate()
+    prices = m.public_prices(first, {"AmazonEKS": names}, None, tmp_path / "prices.json")
+    first.stub.assert_no_pending_responses()  # the failure did not stop the later batches
+    failed = set(batches[1])
+    assert all(prices[("AmazonEKS", n)] is None for n in failed)
+    assert all(prices[("AmazonEKS", n)] == pytest.approx(0.5) for n in names - failed)
+    cached = json.loads((tmp_path / "prices.json").read_text())
+    assert not any(f"AmazonEKS|{n}" in cached for n in failed)  # not cached as misses
+
+    second = PricingSession()  # the next run asks only for the failed batch
+    second.stub.add_response("get_products", price_list(*[product(n, (0, 0.5)) for n in batches[1]]))
+    second.stub.activate()
+    prices = m.public_prices(second, {"AmazonEKS": names}, None, tmp_path / "prices.json")
+    second.stub.assert_no_pending_responses()
+    assert all(v == pytest.approx(0.5) for v in prices.values())
+
+
+def test_misses_cached_by_an_earlier_version_are_looked_up_again(tmp_path):
+    (tmp_path / "prices.json").write_text(json.dumps({"AmazonEKS|EUC1-AmazonEKS-Hours:perCluster": None,
+                                                     "AmazonEC2|EUW3-BoxUsage:m5.large": 0.112}))
+    s = PricingSession()
+    s.stub.add_response("get_products", price_list(product("EUC1-AmazonEKS-Hours:perCluster", (0, 0.10))))
+    s.stub.activate()
+    prices = m.public_prices(s, {"AmazonEC2": {"EUW3-BoxUsage:m5.large"},
+                                 "AmazonEKS": {"EUC1-AmazonEKS-Hours:perCluster"}}, None, tmp_path / "prices.json")
+    s.stub.assert_no_pending_responses()  # one request: EKS only; the EC2 price was kept
+    assert prices[("AmazonEKS", "EUC1-AmazonEKS-Hours:perCluster")] == pytest.approx(0.10)
+
+
+def test_service_candidates():
+    names = {"inspector": ["AmazonInspector"], "inspectorv2": ["AmazonInspectorV2"],
+             "elasticcomputecloud": ["AmazonEC2"], "ec2": ["AmazonEC2"],
+             "simplestorageservice": ["AmazonS3"], "s3": ["AmazonS3"]}
+    assert m.service_candidates("Amazon Inspector", names) == ("AmazonInspector", ["AmazonInspector", "AmazonInspectorV2"])
+    assert m.service_candidates("EC2 - Other", names) == ("AmazonEC2", ["AmazonEC2"])
+    assert m.service_candidates("Amazon Simple Storage Service", names)[0] == "AmazonS3"
+    assert m.service_candidates("Something Unknown", names) == (None, [])
+
+
+def test_glacier_deep_archive_and_fargate_spot(tmp_path):
+    s = PricingSession()
+    wanted = {"AmazonS3": {"EU-TimedStorage-GDA-ByteHrs"}, "AmazonECS": {"EU-SpotUsage-Fargate-vCPU-Hours:perCPU"}}
+    s.stub.add_response("get_products", price_list(product("EU-Fargate-vCPU-Hours:perCPU", (0, 0.04048))))  # AmazonECS
+    s.stub.add_response("get_products", price_list())                                                       # AmazonS3
+    s.stub.add_response("get_products", price_list(product("EU-TimedStorage-GDA-ByteHrs", (0, 0.00099))))   # GDA code
+    s.stub.activate()
+    prices = m.public_prices(s, wanted, None, tmp_path / "prices.json")
+    s.stub.assert_no_pending_responses()
+    assert [c for c, _ in s.values] == ["AmazonECS", "AmazonS3", "AmazonS3GlacierDeepArchive"]
+    assert prices[("AmazonECS", "EU-SpotUsage-Fargate-vCPU-Hours:perCPU")] == pytest.approx(0.04048)
+    assert prices[("AmazonS3", "EU-TimedStorage-GDA-ByteHrs")] == pytest.approx(0.00099)
+
+
+def test_gap_report_log_line_formats(tmp_path, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO)
+    m.log.info("All %d usage types without a public price, %s billed: %s", 3, f"${124367.9:,.0f}", tmp_path)
+    assert "$124,368 billed" in caplog.text

@@ -17,6 +17,8 @@ emissions = alpha[Region] × Σ beta[service] × list-price spend[service]
 - **beta** is a service's intensity in kgCO2e per list-price USD; **alpha** is the Region multiplier (grid intensity, data-centre efficiency).
 - Two scope groups are fitted separately: Scope 2 location-based, and Scope 1 + Scope 3 location-based. Hardware and buildings do not follow the local grid the way electricity does.
 - Fitting uses alternating non-negative least squares over all accounts, a light ridge penalty and a bootstrap over accounts for uncertainty. EC2 and S3, reported directly, anchor the Region multipliers.
+- **EC2 and S3 are split by usage component.** AWS allocates EC2 carbon by normalized instance-hours and S3 carbon by GB-month stored, so a dollar of EBS, data transfer or S3 requests carries very different carbon from a dollar of instances or stored data. EC2 becomes `AmazonEC2:compute`, `:accelerated`, `:highmem`, `:ebs`, `:snapshot`, `:nat`, `:transfer` and `:other`; S3 becomes `AmazonS3:storage`, `:infrequent`, `:archive`, `:requests`, `:transfer` and `:other`. A component under 1% of its service's spend joins `:other`.
+- **EC2 volumes, snapshots, NAT and transfer may be reported under Other.** They also get a coefficient in the Other bucket (`AmazonEC2:ebs@Other`...), and the fit decides where their carbon lands. `predict` adds up both.
 - **Pooling.** Each company exports its coefficients on the log scale with standard errors. `combine` fits a random-effects model that aligns each company's scale and overall level, and estimates how much services differ between companies. Each company then refits with the pooled values as a prior, leaving its own contribution out.
 
 **Public list prices only.** By default, Cost Explorer usage quantities are valued at public on-demand prices from the AWS Price List API, with APIs only and no tables. A FOCUS export's `ListCost` works too. Either way, discounts, Reserved Instances, Savings Plans and private pricing neither distort the coefficients nor leak through them.
@@ -64,7 +66,7 @@ python aws_carbon_model.py predict --model model/model.json --project examples/p
 
 `pull` values each account's monthly usage, per Region, service and usage type, at the public on-demand price; Spot usage is valued at the matching on-demand price. Where a usage type sells under several products (operating systems, database engines), it takes the lowest price, because licenses carry no carbon.
 
-The log reports the share of spend at list price; at least 95% is needed to export. It also lists the largest usage without a public price, and the largest "Other" services, so you can spot AWS Marketplace products. Prices are cached in `~/.cache/aws-carbon-intensity-pool/`.
+The log reports the share of spend at list price; at least 95% is needed to export. It also lists the largest usage without a public price (all of it goes to `data/unpriced.csv`), and the largest "Other" services, so you can spot AWS Marketplace products. Prices are cached in `~/.cache/aws-carbon-intensity-pool/`. Every Cost Explorer request is saved in `data/checkpoint/`: if the session ends, for example on CloudShell's 20 to 30 minute inactivity timeout, run the same command again and it resumes. `--workers` sets how many services are queried in parallel (default 4); `--fresh` starts over.
 
 To use a FOCUS export instead (Databricks or Athena), add `--source focus --focus-table <table>`, after checking `FOCUS_COLUMNS` at the top of the script against your table.
 
@@ -72,6 +74,10 @@ To use a FOCUS export instead (Databricks or Athena), add `--source focus --focu
 - the holdout error against a flat per-Region ratio;
 - an EC2 and S3 calibration check;
 - the services whose coefficients are too uncertain to rely on.
+
+If a check fails, `python aws_carbon_model.py diagnose --data data` compares, in a few minutes and without writing files: carbon per dollar by bucket and month, the EC2 and S3 component mix, and the fit with whole services, with components, and with the Other-bucket copies, each with three weightings (`--weight-power` 1, 0.5 and 0). It prints the coefficients of the option that does best on held-out accounts. Use the winning settings with `fit`, for example `--weight-power 0.5` or `--no-cross-bucket`.
+
+In `predict`, a project line can name a component (`AmazonEC2:ebs`) or the whole service (`AmazonEC2`), which is split by your own component mix.
 
 ## Contributing coefficients
 
@@ -83,6 +89,7 @@ See [PROTOCOL.md](PROTOCOL.md). In short: fit on 12 months of list-price data, `
 | --- | --- |
 | `pull` | Carbon from the AWS Sustainability API, and spend at public list price from Cost Explorer and the Price List API (or FOCUS), into `carbon.csv` and `spend.csv` |
 | `fit` | Fits both scope groups, cross-validates on held-out accounts, bootstraps intervals; `--prior` uses the pool |
+| `diagnose` | Compares fit options on your data quickly, to find why a fit fails |
 | `predict` | Monthly kgCO2e for a project CSV (`region, service, monthly_spend_usd`, services as AWS product codes) |
 | `export` | Writes the shareable contribution file: coefficients and standard errors only |
 | `validate` | Checks contribution files against the protocol and the JSON schema |
