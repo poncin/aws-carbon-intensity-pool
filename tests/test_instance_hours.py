@@ -240,14 +240,14 @@ def test_check_shows_ec2_usage_types_of_chosen_accounts_offline(tmp_path, capsys
     assert "9999: no matching account ids" in out
 
 
-def test_xen_era_families_get_a_coefficient_apart():
-    # high-memory hosts: x1 on Xen-era hardware carries a third of x2idn's carbon per dollar
+def xen_data(n_months=3):
+    """High-memory hosts: x1 on Xen-era hardware carries a third of x2idn's carbon per dollar."""
     rng = np.random.default_rng(11)
     spend, carbon = [], []
     for a in range(120):
         acct, old = f"{a:012d}", rng.random() < 0.4
         fam, kg_usd = ("x1", 0.02) if old else ("x2idn", 0.06)
-        for mth in ("2026-01", "2026-02", "2026-03"):
+        for mth in [str(p) for p in pd.period_range("2026-01", periods=n_months, freq="M")]:
             x, r = 20000 * rng.lognormal(0, 0.5), 5000 * rng.lognormal(0, 0.5)
             spend += [(mth, acct, "eu-west-1", "AmazonEC2", "highmem", fam, x),
                       (mth, acct, "eu-west-1", "AmazonEC2", "compute-r", "r6i", r),
@@ -260,12 +260,31 @@ def test_xen_era_families_get_a_coefficient_apart():
     carbon["scope2_lbm_kg"], carbon["scope1_kg"], carbon["scope3_lbm_kg"] = 0.6 * carbon["kg"], 0.0, 0.4 * carbon["kg"]
     carbon["total_lbm_kg"], carbon["model_version"] = carbon["kg"], "v3.0.1"
     carbon = carbon.drop(columns="kg")
+    return carbon, spend
+
+
+def test_xen_era_families_get_a_coefficient_apart():
+    carbon, spend = xen_data()
     logging.disable(logging.WARNING)
-    ds0, _, cal0 = fit(carbon, spend)
-    ds, fits, cal = fit(carbon, spend, ec2_era=True)
+    ds0, _, cal0 = fit(carbon, spend, ec2_era=False)
+    ds, fits, cal = fit(carbon, spend)  # the default
     logging.disable(logging.NOTSET)
     assert "AmazonEC2:highmem-xen" in ds.features and "AmazonEC2:highmem-xen" not in ds0.features
     kg = lambda f: sum(g[1][ds.features.index(f)] for g in fits.values())
     assert kg("AmazonEC2:highmem-xen") / kg("AmazonEC2:highmem") == pytest.approx(1 / 3, rel=0.1)
     assert cal["EC2"] < 0.03 < cal0["EC2"]
     assert ds.component_feature["AmazonEC2:highmem-xen"] == "AmazonEC2:highmem-xen"
+
+
+def test_a_contribution_with_xen_era_features_validates(tmp_path):
+    carbon, spend = xen_data(n_months=6)
+    carbon.to_csv(tmp_path / "carbon.csv", index=False)
+    spend.to_csv(tmp_path / "spend.csv", index=False)
+    logging.disable(logging.WARNING)
+    m.main(["fit", "--data", str(tmp_path), "--out", str(tmp_path / "model"), "--bootstrap", "30", "--folds", "3"])
+    out = tmp_path / "contributions" / "v3.0.1" / "acme-test.json"
+    m.main(["export", "--model", str(tmp_path / "model" / "model.json"), "--contributor", "acme-test", "--out", str(out)])
+    logging.disable(logging.NOTSET)
+    assert m.validate_contribution(out) == []
+    services = json.loads(out.read_text())["scope_groups"]["scope2_lbm"]["services"]
+    assert "AmazonEC2:highmem-xen" in services and "AmazonEC2:highmem" in services

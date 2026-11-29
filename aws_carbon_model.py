@@ -65,7 +65,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.1"
+SCRIPT_VERSION = "0.3.2"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -1377,7 +1377,7 @@ class Settings:
     cross_bucket: bool = True    # EC2 volumes, transfer and NAT also get a coefficient in the Other bucket
     ec2_unit: str = "usd"        # EC2 instances by list-price dollars ("hours": by normalized instance-hours)
     ec2_split: str = "component"  # EC2 instances by component ("family": a coefficient per instance family)
-    ec2_era: bool = False         # Xen-era instance families apart from Nitro ones, in each component ("-xen")
+    ec2_era: bool = True          # Xen-era instance families apart from Nitro ones, in each component ("-xen")
     family_spread: float = 0.5    # with families: their expected spread around their component's average (0 = no pull)
 
 
@@ -1963,7 +1963,9 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
                 mean = float(v @ beta[idx])
                 if mean > 0:
                     A = np.eye(len(idx)) - np.outer(np.ones(len(idx)), v)
-                    Gp[np.ix_(idx, idx)] += sigma2 / (spread * mean) ** 2 * (A.T @ A)
+                    # capped at 100 times the set's information: as good as equal, still well-conditioned
+                    lam_g = min(sigma2 / (spread * mean) ** 2, 100.0 * float(diag[idx].max()))
+                    Gp[np.ix_(idx, idx)] += lam_g * (A.T @ A)
         hp = h + lam * target
         try:
             R = np.linalg.cholesky(Gp).T
@@ -2442,11 +2444,11 @@ def print_summary(ds: Dataset, validation: dict, cfg: Settings):
 
 DIAGNOSE_SPECS = [  # label, settings that differ from the defaults
     ("whole services", {"components": False, "cross_bucket": False}),
-    ("components, one multiplier set", {"alpha_buckets": "all", "split_alpha": False}),
-    ("components, Other's own multipliers", {}),
-    ("same, Xen-era instances apart", {"ec2_era": True}),
-    ("same, families pulled to component", {"ec2_split": "family"}),
-    ("same, Xen apart, families pulled", {"ec2_era": True, "ec2_split": "family"}),
+    ("components, one multiplier set", {"alpha_buckets": "all", "split_alpha": False, "ec2_era": False}),
+    ("components, Other's own multipliers", {"ec2_era": False}),
+    ("same, Xen-era instances apart", {}),
+    ("same, families pulled to component", {"ec2_split": "family", "ec2_era": False}),
+    ("same, Xen apart, families pulled", {"ec2_split": "family"}),
 ]
 DIAGNOSE_KEYS = ("components", "cross_bucket", "alpha_buckets", "other_level", "split_alpha", "ec2_unit", "ec2_split",
                  "ec2_era", "family_spread")
@@ -2541,7 +2543,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
             return new["ec2_out"] < old["ec2_out"]
         return new["score"] > old["score"]
 
-    prepared = {}
+    prepared, done = {}, {}
     for label, overrides in DIAGNOSE_SPECS:
         spec = defaults | overrides
         if spec["components"] and not has_components:
@@ -2550,9 +2552,16 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
         if spec["ec2_unit"] == "hours" and not has_hours:
             say(f"   {label:<36} skipped: spend.csv has no normalized hours (rerun pull with --skip-carbon)")
             continue
-        if (spec["ec2_split"] == "family" or spec["ec2_era"]) and not has_family:
+        if spec["ec2_split"] == "family" and not has_family:
             say(f"   {label:<36} skipped: spend.csv has no instance families (rerun pull with --skip-carbon)")
             continue
+        if not (spec["components"] and has_family):
+            spec["ec2_era"] = False  # nothing to split: no components, or no families to tell Xen from Nitro
+        effective = tuple(spec[k] for k in DIAGNOSE_KEYS)
+        if effective in done:
+            say(f"   {label:<36} same as '{done[effective]}' here: spend.csv has no instance families")
+            continue
+        done[effective] = label
         key = tuple(spec[k] for k in PREPARE_KEYS)
         if key not in prepared:
             prepared.clear()  # one prepared dataset at a time, besides the best ones
@@ -2651,8 +2660,8 @@ def _fit_flags(c: Settings) -> list:
             out.append(f"{flag} {getattr(c, key)}")
     if c.split_alpha != d.split_alpha:
         out.append("--split-alpha" if c.split_alpha else "--shared-alpha")
-    if c.ec2_era and not d.ec2_era:
-        out.append("--ec2-era")
+    if c.ec2_era != d.ec2_era:
+        out.append("--ec2-era" if c.ec2_era else "--no-ec2-era")
     if c.ec2_split == "family" and c.family_spread != d.family_spread:
         out.append(f"--family-spread {c.family_spread:g}")
     return out
@@ -3464,8 +3473,10 @@ def main(argv=None):
                         help="EC2 instances by list-price dollars (default) or by normalized instance-hours")
         sp.add_argument("--ec2-split", choices=["component", "family"], default=d.ec2_split,
                         help="EC2 instances by component (default) or with a coefficient per instance family")
-        sp.add_argument("--ec2-era", action="store_true", default=d.ec2_era,
-                        help="fit Xen-era instance families (x1, x1e, m4, t2, c4, r4...) apart from Nitro ones")
+        sp.add_argument("--ec2-era", dest="ec2_era", action="store_true", default=d.ec2_era,
+                        help="fit Xen-era instance families (x1, x1e, m4, t2, c4, r4...) apart from Nitro ones (default)")
+        sp.add_argument("--no-ec2-era", dest="ec2_era", action="store_false",
+                        help="Xen-era and Nitro instance families together in each component")
         sp.add_argument("--family-spread", type=float, default=d.family_spread,
                         help="with --ec2-split family: how far families may sit from their component's average, "
                              "as a share of it (default 0.5; 0 = fitted freely)")
