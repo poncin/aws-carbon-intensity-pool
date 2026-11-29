@@ -205,3 +205,17 @@ def test_diagnose_without_components_still_runs(data):
     carbon, spend = data
     report = m.diagnose(carbon, spend.drop(columns="component"), m.Settings(folds=3))
     assert "skipped: spend.csv has no component column" in report
+
+
+def test_csvs_with_long_empty_stretches_load_as_categories(tmp_path):
+    rows = 450_000  # several read chunks, one of them with no component at all
+    spend = pd.DataFrame({"month": "2026-01", "account_id": "000000000001", "region": "eu-west-1",
+                          "service": ["AWSConfig"] * (rows - 10) + ["AmazonEC2"] * 10,
+                          "component": [""] * (rows - 10) + ["compute"] * 10, "bucket": "Other",
+                          "spend_usd": 1.0, "price_basis": "list"})
+    spend.to_csv(tmp_path / "spend.csv", index=False)
+    pd.DataFrame({"month": ["2026-01"], "account_id": ["000000000001"], "region": ["eu-west-1"], "bucket": ["Other"],
+                  "model_version": ["v3.0.1"], "total_lbm_kg": [1.0]}).to_csv(tmp_path / "carbon.csv", index=False)
+    carbon, loaded = m.load_csvs(tmp_path)
+    assert isinstance(loaded["component"].dtype, pd.CategoricalDtype) and len(loaded) == rows
+    assert loaded["account_id"].iat[0] == "000000000001" and set(loaded["component"].dropna()) == {"compute"}

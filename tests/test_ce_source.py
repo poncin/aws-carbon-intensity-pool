@@ -189,6 +189,7 @@ def test_list_share_decides_exportability(tmp_path):
     carbon, spend = m.load_csvs(d)
     ds = m.prepare(carbon, spend, m.Settings(months=None, min_spend=0))
     assert ds.price_basis == "list" and ds.info["list_price_share"] >= 0.95
+    spend["price_basis"] = spend["price_basis"].astype(str)  # load_csvs reads text as categories
     spend.loc[spend.index[:len(spend) // 5], "price_basis"] = "billed"
     ds = m.prepare(carbon, spend, m.Settings(months=None, min_spend=0))
     assert ds.price_basis == "partial-list"
@@ -249,6 +250,20 @@ def test_an_interrupted_pull_resumes_where_it_stopped(tmp_path):
     third.stubs["pricing"].activate()  # no responses queued: any request would fail the test
     again = m.pull_spend_ce(third, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1)
     pd.testing.assert_frame_equal(again, out)
+
+    # Written straight to a file, service by service, the same rows come out
+    fourth = FakeSession()
+    fourth.stubs["ce"].activate()
+    fourth.stubs["pricing"].activate()
+    path = tmp_path / "spend.csv"
+    path.write_text("previous version\n")
+    assert m.pull_spend_ce(fourth, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1,
+                           spend_path=path) is None
+    written = pd.read_csv(path, dtype={"account_id": str, "component": str, "month": str}).fillna({"component": ""})
+    keys = ["month", "account_id", "region", "service", "component", "price_basis"]
+    pd.testing.assert_frame_equal(written.sort_values(keys).reset_index(drop=True)[out.columns],
+                                  out.sort_values(keys).reset_index(drop=True), check_dtype=False)
+    assert not path.with_suffix(".tmp").exists()
 
 
 def test_a_checkpoint_for_another_window_is_refused(tmp_path):

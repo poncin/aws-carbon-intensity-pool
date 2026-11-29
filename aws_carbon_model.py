@@ -636,12 +636,40 @@ def _pull_unit(ce, tp, flt, ck: Checkpoint, key: str, folder: Path):
             return
 
 
+TEXT_COLS = ["month", "account_id", "usage_type"]
+
+
 def _read_unit(folder: Path) -> pd.DataFrame:
-    files = sorted(folder.glob("p*.csv"))
-    if not files:
-        return pd.DataFrame(columns=UNIT_COLS)
-    return pd.concat([pd.read_csv(f, dtype={"account_id": str, "usage_type": str, "month": str}) for f in files],
-                     ignore_index=True)
+    """A query's saved pages, text columns as categories: a fraction of the memory of Python strings."""
+    frames = [pd.read_csv(f, dtype={c: "category" for c in TEXT_COLS} | {"quantity": float, "billed_usd": float})
+              for f in sorted(folder.glob("p*.csv"))]
+    if not frames:
+        return pd.DataFrame({c: pd.Categorical([]) if c in TEXT_COLS else np.array([], float) for c in UNIT_COLS})
+    return _concat_categorical(frames)
+
+
+def _concat_categorical(frames: list) -> pd.DataFrame:
+    """pd.concat that keeps categorical columns categorical (plain concat turns them back into objects)."""
+    from pandas.api.types import union_categoricals
+
+    cols = {}
+    for c in frames[0].columns:
+        if isinstance(frames[0][c].dtype, pd.CategoricalDtype):
+            cols[c] = union_categoricals([f[c] for f in frames])
+        else:
+            cols[c] = np.concatenate([f[c].to_numpy() for f in frames])
+    return pd.DataFrame(cols)
+
+
+def _take(values, codes) -> pd.Categorical:
+    """Per-row values from one value per category, given the rows' category codes."""
+    return pd.Categorical(list(values)).take(np.asarray(codes))
+
+
+def _unit_usage_types(folder: Path) -> set:
+    """Usage types in a service's saved pages (the Region-split queries only repeat some of them)."""
+    return {u for f in sorted((folder / "all").glob("p*.csv"))
+            for u in pd.read_csv(f, usecols=["usage_type"], dtype=str)["usage_type"].dropna()}
 
 
 def _run_all(func, items, workers: int, label: str):
@@ -664,7 +692,7 @@ def _run_all(func, items, workers: int, label: str):
 
 def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
                   checkpoint_dir: Path | None = None, workers: int = 4, fresh: bool = False,
-                  unpriced_path: Path | None = None) -> pd.DataFrame:
+                  unpriced_path: Path | None = None, spend_path: Path | None = None) -> pd.DataFrame | None:
     """Usage quantities from Cost Explorer, valued at public on-demand prices.
 
     Covers on-demand, Savings Plan and Reserved Instance covered usage alike, so discounts and
@@ -759,66 +787,98 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
 
     _run_all(pull_service, services, workers, "Cost Explorer services")
 
-    parts = []
-    for name in services:
+    # The usage-type table can outgrow CloudShell's memory, so it is never held whole: one service at a time,
+    # text as categories, first to list the usage types to price, then to value them and sum the usage types
+    # away. With spend_path, each service's rows go straight to that file.
+    def service_rows(name):
         folder = ck.dir / "services" / _slug(name)
         main = _read_unit(folder / "all")
-        main = main[~main["usage_type"].isin(ambiguous)].copy()
-        main["region"] = [min(seen[u]) if u in seen else "global" for u in main["usage_type"]]
+        main = main[~main["usage_type"].isin(ambiguous)]
+        cats = main["usage_type"].cat.categories
+        main = main.assign(region=_take([min(seen[u]) if u in seen else "global" for u in cats],
+                                        main["usage_type"].cat.codes))
         subs = [main]
         for sub in sorted(folder.glob("region-*")):
             d = _read_unit(sub)
-            d["region"] = sub.name[len("region-"):]
-            subs.append(d)
-        part = pd.concat(subs, ignore_index=True)
-        part["service"] = code_of[name] or name
-        parts.append(part)
-    df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=UNIT_COLS + ["region", "service"])
-    df = df[["month", "account_id", "region", "service", "usage_type", "quantity", "billed_usd"]]
-    df["quantity"] = df["quantity"].astype(float)
-    df["billed_usd"] = df["billed_usd"].astype(float)
-    wanted = df[df["service"].isin(candidates)].groupby("service")["usage_type"].agg(lambda u: set(u)).to_dict()
-    prices = public_prices(session, wanted, candidates, cache_path)
-    df["unit_price"] = [prices.get((c, u)) for c, u in zip(df["service"], df["usage_type"])]
-    priced = df["unit_price"].notna() & (df["quantity"] > 0)
-    df["spend_usd"] = np.where(priced, df["quantity"] * df["unit_price"].fillna(0), df["billed_usd"])
-    df["price_basis"] = np.where(priced, "list", "billed")
-    df["billed_without_list_usd"] = np.where(priced, 0.0, df["billed_usd"])
+            subs.append(d.assign(region=pd.Categorical([sub.name[len("region-"):]] * len(d))))
+        return _concat_categorical(subs) if len(subs) > 1 else main.reset_index(drop=True)
 
-    total = df["spend_usd"].clip(lower=0).sum()
-    share = df.loc[priced, "spend_usd"].sum() / total if total > 0 else 0.0
+    wanted = {}
+    for name in services:
+        if code_of[name] in candidates:
+            wanted.setdefault(code_of[name], set()).update(_unit_usage_types(ck.dir / "services" / _slug(name)))
+    prices = public_prices(session, wanted, candidates, cache_path)
+
+    out_cols = ["month", "account_id", "region", "service", "component", "bucket", "spend_usd", "price_basis",
+                "billed_without_list_usd"]
+    tmp_path = spend_path.with_suffix(".tmp") if spend_path else None
+    if tmp_path:
+        pd.DataFrame(columns=out_cols).to_csv(tmp_path, index=False)
+    outs, gap_parts, mixes, other_spend = [], [], {}, {}
+    total = listed = billed_total = 0.0
+    for name in services:
+        part = service_rows(name)
+        if part.empty:
+            continue
+        svc = code_of[name] or name
+        uts, codes = part["usage_type"].cat.categories, part["usage_type"].cat.codes.to_numpy()
+        unit = np.array([np.nan if prices.get((svc, u)) is None else prices[(svc, u)] for u in uts], float)[codes]
+        qty, billed = part["quantity"].to_numpy(float), part["billed_usd"].to_numpy(float)
+        priced = ~np.isnan(unit) & (qty > 0)
+        part["spend_usd"] = np.where(priced, qty * np.nan_to_num(unit), billed)
+        part["price_basis"] = pd.Categorical(np.where(priced, "list", "billed"))
+        part["billed_without_list_usd"] = np.where(priced, 0.0, billed)
+        total += float(part["spend_usd"].clip(lower=0).sum())
+        listed += float(part["spend_usd"].to_numpy()[priced].sum())
+        billed_total += float(np.clip(billed, 0, None).sum())
+        if (~priced).any():
+            gap_parts.append(part[~priced].groupby("usage_type", as_index=False, observed=True)[
+                ["billed_usd", "quantity"]].sum().assign(service=svc))
+        part["component"] = _take([component_of(svc, u) for u in uts], codes)
+        rc = part["region"].cat
+        part["region"] = _take([norm_region(r) for r in rc.categories], rc.codes.to_numpy())
+        agg = part.groupby(["month", "account_id", "region", "component", "price_basis"], as_index=False, observed=True)[
+            ["spend_usd", "billed_without_list_usd"]].sum()
+        del part
+        agg["account_id"] = agg["account_id"].astype(str).str.zfill(12)
+        agg["service"], agg["bucket"] = svc, bucket_of(svc)
+        if svc in SERVICE_COMPONENTS:
+            for c, v in agg.groupby("component", observed=True)["spend_usd"].sum().items():
+                mixes.setdefault(svc, {})[c] = mixes.get(svc, {}).get(c, 0.0) + float(v)
+        elif agg["bucket"].iat[0] == "Other":
+            other_spend[svc] = other_spend.get(svc, 0.0) + float(agg["spend_usd"].sum())
+        if tmp_path:
+            agg[out_cols].to_csv(tmp_path, mode="a", header=False, index=False)
+        else:
+            outs.append(agg[out_cols])
+    share = listed / total if total > 0 else 0.0
     log.info("Spend at public list price: %.1f%%", 100 * share)
     if share < LIST_SHARE_MIN:
         log.warning("Under %.0f%% of spend has a public price; the model will not be exportable", 100 * LIST_SHARE_MIN)
-    gaps = df[~priced].groupby(["service", "usage_type"], as_index=False)[["billed_usd", "quantity"]].sum()
-    gaps = gaps.sort_values("billed_usd", ascending=False)
-    if len(gaps):
+    if gap_parts:
+        gaps = pd.concat([g.astype({"usage_type": str}) for g in gap_parts], ignore_index=True).groupby(
+            ["service", "usage_type"], as_index=False)[["billed_usd", "quantity"]].sum().sort_values("billed_usd", ascending=False)
         top = gaps.head(10)
         log.info("Largest usage without a public price: %s",
                  ", ".join(f"{a}/{b} ${v:,.0f}" for a, b, v in zip(top["service"], top["usage_type"], top["billed_usd"])))
         if unpriced_path:
-            billed_total = df["billed_usd"].clip(lower=0).sum()
             gaps["share_of_billed"] = (gaps["billed_usd"] / billed_total).round(6) if billed_total > 0 else 0.0
             gaps.to_csv(unpriced_path, index=False)
             log.info("All %d usage types without a public price, %s billed: %s",
                      len(gaps), f"${gaps['billed_usd'].sum():,.0f}", unpriced_path)
-    df["region"] = df["region"].map(norm_region)
-    df["account_id"] = df["account_id"].astype(str).str.zfill(12)
-    pairs = df[["service", "usage_type"]].drop_duplicates()
-    comp = {(s, u): component_of(s, u) for s, u in zip(pairs["service"], pairs["usage_type"])}
-    df["component"] = [comp[(s, u)] for s, u in zip(df["service"], df["usage_type"])]
-    out = df.groupby(["month", "account_id", "region", "service", "component", "price_basis"], as_index=False)[
-        ["spend_usd", "billed_without_list_usd"]].sum()
-    out["bucket"] = out["service"].map(bucket_of)
-    for svc in SERVICE_COMPONENTS:
-        mix = out[out["service"] == svc].groupby("component")["spend_usd"].sum()
-        if mix.sum() > 0:
-            log.info("%s by component: %s", svc, ", ".join(f"{c} {100 * v / mix.sum():.0f}%" for c, v in
-                                                          mix.sort_values(ascending=False).items()))
-    top = out[out["bucket"] == "Other"].groupby("service")["spend_usd"].sum().nlargest(15)
-    log.info("Largest Other services: %s", ", ".join(top.index))
-    return out[["month", "account_id", "region", "service", "component", "bucket", "spend_usd", "price_basis",
-                "billed_without_list_usd"]]
+    for svc, mix in mixes.items():
+        t = sum(mix.values())
+        if t > 0:
+            log.info("%s by component: %s", svc, ", ".join(f"{c} {100 * v / t:.0f}%" for c, v in
+                                                          sorted(mix.items(), key=lambda kv: -kv[1])))
+    log.info("Largest Other services: %s", ", ".join(sorted(other_spend, key=lambda k: -other_spend[k])[:15]))
+    if tmp_path:
+        tmp_path.replace(spend_path)  # only a complete file replaces the previous one
+        return None
+    keys = ["month", "account_id", "region", "service", "component", "bucket", "price_basis"]
+    out = pd.concat(outs, ignore_index=True) if outs else pd.DataFrame(columns=out_cols)
+    out = out.astype({c: str for c in keys}).groupby(keys, as_index=False)[["spend_usd", "billed_without_list_usd"]].sum()
+    return out[out_cols]
 
 
 # ---------------------------------------------------------------------------
@@ -974,19 +1034,55 @@ class Dataset:
     service_mix: dict | None = None  # service -> {component feature: share of its spend}
 
 
+SPEND_TEXT = ["month", "account_id", "region", "service", "component", "price_basis", "bucket"]
+CARBON_TEXT = ["month", "account_id", "region", "bucket"]
+
+
+def read_csv_categories(path: Path, text: list, extra: dict | None = None, chunksize: int = 200_000) -> pd.DataFrame:
+    """A CSV with its text columns as categories, read in chunks: a fraction of the memory of Python strings."""
+    head = pd.read_csv(path, nrows=0).columns
+    text = [c for c in text if c in head]
+    dtype = {c: str for c in text} | (extra or {})
+    chunks = []
+    for chunk in pd.read_csv(path, dtype=dtype, chunksize=chunksize):
+        chunks.append(chunk.astype({c: "category" for c in text}))
+    if not chunks:
+        return pd.read_csv(path, dtype=dtype).astype({c: "category" for c in text})
+    return _concat_categorical(chunks)
+
+
 def load_csvs(data_dir: Path):
-    carbon = pd.read_csv(data_dir / "carbon.csv", dtype={"account_id": str, "month": str, "model_version": str})
-    spend = pd.read_csv(data_dir / "spend.csv", dtype={"account_id": str, "month": str, "service": str, "component": str})
-    return carbon, spend
+    """carbon.csv and spend.csv, text columns as categories (spend.csv can run to millions of rows)."""
+    return (read_csv_categories(data_dir / "carbon.csv", CARBON_TEXT, {"model_version": str}),
+            read_csv_categories(data_dir / "spend.csv", SPEND_TEXT))
+
+
+def _cat(s: pd.Series, f=None) -> pd.Series:
+    """s as a categorical; with f, f is applied once per category (and to None for missing values)."""
+    c = s if isinstance(s.dtype, pd.CategoricalDtype) else s.astype("category")
+    if f is None:
+        return c
+    codes = c.cat.codes.to_numpy().astype(np.int64)
+    values = [f(v) for v in c.cat.categories] + [f(None)]
+    codes = np.where(codes < 0, len(values) - 1, codes)
+    return pd.Series(pd.Categorical(values).take(codes), index=s.index)
+
+
+def _text(v) -> str:
+    return "" if v is None or (isinstance(v, float) and math.isnan(v)) else str(v)
 
 
 def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_services=()) -> Dataset:
-    """Join carbon and spend on account x Region x month x bucket. keep_services bypass the coverage threshold."""
-    carbon, spend = carbon.copy(), spend.copy()
+    """Join carbon and spend on account x Region x month x bucket. keep_services bypass the coverage threshold.
+
+    Works on category codes rather than strings, so millions of spend rows fit in CloudShell's memory.
+    """
+    carbon = carbon[[c for c in carbon.columns if c in CARBON_TEXT + ["model_version"] + CARBON_COLS]].copy()
+    spend = spend[[c for c in spend.columns if c in SPEND_TEXT + ["spend_usd"]]].copy()
     for df in (carbon, spend):
-        df["account_id"] = df["account_id"].astype(str).str.strip().str.zfill(12)
-        df["region"] = df["region"].map(norm_region)
-        df["month"] = df["month"].astype(str).str[:7]
+        df["account_id"] = _cat(df["account_id"], lambda a: _text(a).strip().zfill(12))
+        df["region"] = _cat(df["region"], norm_region)
+        df["month"] = _cat(df["month"], lambda x: _text(x)[:7])
     for col in CARBON_COLS:
         if col not in carbon:
             carbon[col] = 0.0
@@ -1003,77 +1099,137 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     if cfg.months:
         months = months[-cfg.months:]
     carbon = carbon[carbon["month"].isin(months)]
-    spend = spend[spend["month"].isin(months) & (spend["spend_usd"] > 0)].copy()
-    spend["bucket"] = spend["service"].map(bucket_of)
+    spend = spend[spend["month"].isin(months).to_numpy() & (spend["spend_usd"] > 0).to_numpy()]
+    spend = spend.assign(service=_cat(spend["service"], _text))
+    spend["bucket"] = _cat(spend["service"], bucket_of)
+    spend["spend_usd"] = spend["spend_usd"].astype(float)
+    usd = spend["spend_usd"].to_numpy()
     if "price_basis" in spend:
-        list_share = float(spend.loc[spend["price_basis"] == "list", "spend_usd"].sum() / max(spend["spend_usd"].sum(), 1e-12))
+        list_share = float(usd[(spend["price_basis"] == "list").to_numpy()].sum() / max(usd.sum(), 1e-12))
     else:
         list_share = 0.0
     price_basis = "list" if list_share >= LIST_SHARE_MIN else ("unknown" if "price_basis" not in spend else "partial-list")
     if price_basis != "list":
         log.warning("Only %.1f%% of spend is at public list price; the model cannot be exported", 100 * list_share)
-    spend.loc[spend["bucket"] == "CloudFront", "region"] = "global"  # AWS reports CloudFront under Global
+    is_cf = (spend["bucket"] == "CloudFront").to_numpy()
+    if is_cf.any():  # AWS reports CloudFront under Global
+        region = spend["region"].astype(str).to_numpy(object)
+        region[is_cf] = "global"
+        spend["region"] = _cat(pd.Series(region, index=spend.index))
+    if "component" not in spend or not cfg.components:
+        spend["component"] = pd.Categorical([""] * len(spend))
+    spend["component"] = _cat(spend["component"], _text)
+
+    # One feature per (service, component) pair: decided on the pairs, then spread to the rows
+    grouped = spend.groupby(["service", "component"], observed=True, sort=True)
+    pair_of_row = grouped.ngroup().to_numpy()
+    pairs = grouped.agg(usd=("spend_usd", "sum"), n=("account_id", "nunique")).reset_index()
+    pairs["service"], pairs["component"] = pairs["service"].astype(str), pairs["component"].astype(str)
+    pairs["bucket"] = pairs["service"].map(bucket_of)
 
     # Services below the coverage threshold share one LONG_TAIL coefficient, unless a prior covers them
-    other = spend[spend["bucket"] == "Other"]
-    stats = other.groupby("service").agg(spend=("spend_usd", "sum"), n_accounts=("account_id", "nunique"))
+    other = spend[(spend["bucket"] == "Other").to_numpy()]
+    stats = other.groupby("service", observed=True).agg(spend=("spend_usd", "sum"), n_accounts=("account_id", "nunique"))
+    stats.index = stats.index.astype(str)
     stats["share"] = stats["spend"] / max(stats["spend"].sum(), 1e-12)
     keep = set(stats.index[(stats["share"] >= cfg.coverage) & (stats["n_accounts"] >= cfg.min_accounts)])
     keep |= set(keep_services) & set(stats.index)
-    spend["feature"] = np.where((spend["bucket"] != "Other") | spend["service"].isin(keep), spend["service"], LONG_TAIL)
+    del other
 
     # EC2 and S3 usage components; a small one joins its service's "other" component
-    if "component" not in spend or not cfg.components:
-        spend["component"] = ""
-    spend["component"] = spend["component"].fillna("").astype(str)
-    split = (spend["component"] != "") & (spend["bucket"] != "Other")
-    spend.loc[split, "feature"] = spend.loc[split, "service"] + ":" + spend.loc[split, "component"]
+    split = (pairs["component"] != "") & (pairs["bucket"] != "Other")
+    pairs["feature"] = np.where(pairs["bucket"] != "Other", pairs["service"],
+                                np.where(pairs["service"].isin(keep), pairs["service"], LONG_TAIL))
+    pairs.loc[split, "feature"] = pairs.loc[split, "service"] + ":" + pairs.loc[split, "component"]
     service_mix = {}
     if split.any():
-        cst = spend[split].groupby(["service", "feature"]).agg(usd=("spend_usd", "sum"), n=("account_id", "nunique"))
-        cst["share"] = cst["usd"] / cst.groupby(level=0)["usd"].transform("sum")
-        small = [f for (s, f), r in cst.iterrows()
-                 if (r["share"] < cfg.coverage or r["n"] < cfg.min_accounts) and not f.endswith(":other")]
-        merge = spend["feature"].isin(small)
-        spend.loc[merge, "feature"] = spend.loc[merge, "service"] + ":other"
-        for svc, grp in spend[split].groupby("service"):
-            sh = grp.groupby("feature")["spend_usd"].sum()
+        sp = pairs[split]
+        share = sp["usd"] / sp.groupby("service")["usd"].transform("sum")
+        small = split & pairs.index.isin(sp.index[((share < cfg.coverage) | (sp["n"] < cfg.min_accounts))
+                                                  & ~sp["feature"].str.endswith(":other")])
+        pairs.loc[small, "feature"] = pairs.loc[small, "service"] + ":other"
+        for svc, grp in pairs[split].groupby("service"):
+            sh = grp.groupby("feature")["usd"].sum()
             service_mix[svc] = {f: round(float(v), 6) for f, v in (sh / sh.sum()).items()}
-        if cfg.cross_bucket:  # also offered to another bucket: the fit decides where their carbon is reported
-            copies = []
-            for f, b in CROSS_BUCKET.items():
-                part = spend[spend["feature"] == f].copy()
-                if len(part):
-                    part["bucket"], part["feature"] = b, f"{f}@{b}"
-                    copies.append(part)
-            spend = pd.concat([spend, *copies], ignore_index=True)
 
-    fstats = spend.groupby(["bucket", "feature"]).agg(spend_usd=("spend_usd", "sum"), n_accounts=("account_id", "nunique"))
-    fstats["share_of_bucket"] = fstats["spend_usd"] / fstats.groupby(level=0)["spend_usd"].transform("sum")
-    fstats = fstats.reset_index()
+    # Row arrays: month, account, Region and bucket codes, feature index, spend
+    names = sorted(set(pairs["feature"]))
+    fidx = {f: i for i, f in enumerate(names)}
+    f_row = pairs["feature"].map(fidx).to_numpy().astype(np.int32)[pair_of_row]
+    del pair_of_row
+    b_row = np.array([BUCKETS.index(b) for b in spend["bucket"].cat.categories], np.int32)[spend["bucket"].cat.codes.to_numpy()]
+    m_cat, a_cat, r_cat = (spend[c].cat for c in ("month", "account_id", "region"))
+    m_row, a_row, r_row = (c.codes.to_numpy().astype(np.int32) for c in (m_cat, a_cat, r_cat))
+    if split.any() and cfg.components and cfg.cross_bucket:
+        # also offered to another bucket: the fit decides where their carbon is reported
+        n0, take, add_f, add_b = len(f_row), [], [], []
+        for f, b in CROSS_BUCKET.items():
+            if f not in fidx:
+                continue
+            fidx[f"{f}@{b}"] = len(names)
+            names.append(f"{f}@{b}")
+            rows = np.flatnonzero(f_row[:n0] == fidx[f])
+            take.append(rows)
+            add_f.append(np.full(len(rows), fidx[f"{f}@{b}"], np.int32))
+            add_b.append(np.full(len(rows), BUCKETS.index(b), np.int32))
+        if take:
+            ii = np.concatenate(take)
+            f_row, b_row = np.concatenate([f_row, *add_f]), np.concatenate([b_row, *add_b])
+            m_row, a_row, r_row = (np.concatenate([v, v[ii]]) for v in (m_row, a_row, r_row))
+            usd = np.concatenate([usd, usd[ii]])
+    NB, NR, NA = len(BUCKETS), len(r_cat.categories), len(a_cat.categories)
+    key = ((m_row.astype(np.int64) * NA + a_row) * NR + r_row) * NB + b_row
+    ukey, row_of = np.unique(key, return_inverse=True)
+    del key, m_row, b_row, r_row
+
+    # Feature table, in display order: bucket, then spend (LONG_TAIL last in its bucket)
+    nf = len(names)
+    f_usd = np.bincount(f_row, weights=usd, minlength=nf)
+    f_acc = np.bincount(np.unique(f_row.astype(np.int64) * NA + a_row) // NA, minlength=nf)
+    del a_row
+    region_of_row = (ukey // NB) % NR
+    global_code = list(r_cat.categories).index("global") if "global" in r_cat.categories else -1
+    f_nonglobal = np.bincount(f_row, weights=(region_of_row[row_of] != global_code).astype(float), minlength=nf)
+    fstats = pd.DataFrame({"bucket": [bucket_of(f) if f != LONG_TAIL else "Other" for f in names], "feature": names,
+                           "spend_usd": f_usd, "n_accounts": f_acc.astype(int)})
+    fstats["share_of_bucket"] = fstats["spend_usd"] / fstats.groupby("bucket")["spend_usd"].transform("sum")
     fstats["bucket_order"] = fstats["bucket"].map({b: i for i, b in enumerate(BUCKETS)})
     fstats["is_tail"] = fstats["feature"] == LONG_TAIL
     fstats = fstats.sort_values(["bucket_order", "is_tail", "spend_usd"], ascending=[True, True, False])
+    position = np.empty(nf, np.int64)
+    position[fstats.index.to_numpy()] = np.arange(nf)  # old feature index -> display position
     features = fstats["feature"].tolist()
-    global_only = spend.groupby("feature")["region"].agg(lambda r: bool((r == "global").all())).to_dict()
+    global_only = dict(zip(names, f_nonglobal == 0))
+    fstats = fstats.reset_index(drop=True)
 
-    wide = spend.pivot_table(index=KEYS, columns="feature", values="spend_usd", aggfunc="sum", fill_value=0.0)
-    wide = wide.reindex(columns=features, fill_value=0.0)
-    row_total = wide.sum(axis=1)
-    info = {"rows_with_spend": int(len(wide)), "list_price_share": round(list_share, 4)}
-    keep_rows = (row_total >= cfg.min_spend).to_numpy()
+    # Rows kept: enough spend, and an account-month AWS reports carbon for; X is built for those only
+    row_total = np.bincount(row_of, weights=usd, minlength=len(ukey))
+    info = {"rows_with_spend": int(len(ukey)), "list_price_share": round(list_share, 4)}
+    keep_rows = row_total >= cfg.min_spend
     info["rows_below_min_spend"] = int((~keep_rows).sum())
-    wide = wide[keep_rows]
-
+    idx = pd.DataFrame({
+        "month": np.asarray(m_cat.categories, object)[ukey // (NB * NR * NA)],
+        "account_id": np.asarray(a_cat.categories, object)[(ukey // (NB * NR)) % NA],
+        "region": np.asarray(r_cat.categories, object)[region_of_row],
+        "bucket": np.asarray(BUCKETS, object)[ukey % NB],
+    })[keep_rows].reset_index(drop=True)
+    carbon = carbon.astype({c: str for c in CARBON_TEXT})
     present = set(zip(carbon["month"], carbon["account_id"]))  # account-months AWS reports at all
-    idx = wide.index.to_frame(index=False)
     has_carbon = np.fromiter(((m, a) in present for m, a in zip(idx["month"], idx["account_id"])), bool, len(idx))
     info["rows_without_carbon_data"] = int((~has_carbon).sum())
-    wide = wide[has_carbon]
+    idx = idx[has_carbon].reset_index(drop=True)
+    final = keep_rows.copy()
+    final[keep_rows] = has_carbon
+    new_row = np.cumsum(final) - 1
+    sel = final[row_of]
+    X = np.bincount(new_row[row_of[sel]].astype(np.int64) * nf + position[f_row[sel]], weights=usd[sel],
+                    minlength=int(final.sum()) * nf).reshape(int(final.sum()), nf)
+    del row_of, f_row, usd, sel, ukey
 
     cagg = carbon.groupby(KEYS)[CARBON_COLS].sum()
-    target = cagg.reindex(wide.index).fillna(0.0)
-    unmatched = cagg.index.difference(wide.index)
+    rows = pd.MultiIndex.from_frame(idx[KEYS])
+    target = cagg.reindex(rows).fillna(0.0)
+    unmatched = cagg.index.difference(rows)
     info["carbon_rows_without_spend"] = int(len(unmatched))
     info["kg_without_spend"] = float(cagg.loc[unmatched, "total_lbm_kg"].sum())
     info["kg_total"] = float(cagg["total_lbm_kg"].sum())
@@ -1092,23 +1248,22 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         log.warning("No scope breakdown in carbon data; fitting total LBM as one group")
         targets = {"total_lbm": target["total_lbm_kg"].to_numpy(float)}
 
-    idx = wide.index.to_frame(index=False)
     regions = sorted(idx["region"].unique())
     rmap = {r: i for i, r in enumerate(regions)}
-    info.update(rows_used=int(len(wide)), accounts=int(idx["account_id"].nunique()), regions=len(regions))
-    own_cols = [f for f in features if "@" not in f]
+    info.update(rows_used=int(len(X)), accounts=int(idx["account_id"].nunique()), regions=len(regions))
+    own = np.array(["@" not in f for f in features])
     return Dataset(
-        X=wide.to_numpy(float),
+        X=X,
         targets=targets,
         bucket=idx["bucket"].to_numpy(),
         ridx=idx["region"].map(rmap).to_numpy(int),
         account=idx["account_id"].to_numpy(),
-        row_spend=wide[own_cols].sum(axis=1).to_numpy(float),
-        row_total=wide.sum(axis=1).to_numpy(float),
+        row_spend=X[:, own].sum(axis=1),
+        row_total=X.sum(axis=1),
         regions=regions,
         features=features,
         feature_bucket=fstats["bucket"].tolist(),
-        feature_global=[global_only.get(f, False) for f in features],
+        feature_global=[bool(global_only.get(f, False)) for f in features],
         feature_stats=fstats.drop(columns=["bucket_order", "is_tail"]),
         region_accounts=idx.groupby("region")["account_id"].nunique().to_dict(),
         months=months,
@@ -1161,10 +1316,12 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
     u = o = 0.0
     # Sufficient statistics per Region, computed once: every step below needs only these
     Gr, hr = np.zeros((n_regions, p, p)), np.zeros((n_regions, p))
-    for r in np.unique(ridx):
-        m = ridx == r
-        Xw = X[m] * w[m][:, None]
-        Gr[r], hr[r] = Xw.T @ X[m], Xw.T @ y[m]
+    for r in np.unique(ridx[w > 0]):
+        m = (ridx == r) & (w > 0)
+        Xm = X[m]
+        Xw = Xm * w[m][:, None]
+        Gr[r], hr[r] = Xw.T @ Xm, Xw.T @ y[m]
+        del Xm, Xw
     G = np.zeros((p, p))
     it = 0
     for it in range(1, max_iter + 1):
@@ -1243,7 +1400,8 @@ def fit_group(ds: Dataset, y, w, mult, cfg: Settings, prior=None):
     region_spend = np.bincount(ds.ridx[m], weights=ds.row_spend[m] * mult[m], minlength=R)
     a0 = _alpha_init(ds, y, mult)
     fixed = np.array([r == "global" for r in ds.regions])
-    args = (ds.X[m], y[m], ds.ridx[m], (w * mult)[m], region_spend, cfg.ridge, cfg.alpha_shrink, a0)
+    # Rows left out carry zero weight, which removes them from every sum without copying X
+    args = (ds.X, y, ds.ridx, w * mult, region_spend, cfg.ridge, cfg.alpha_shrink, a0)
     res = fit_bilinear(*args, fixed=fixed)
     if prior is not None:
         res = fit_bilinear(*args, alpha_start=res["alpha"], beta_init=res["beta"], prior=prior, fixed=fixed)
@@ -1252,8 +1410,9 @@ def fit_group(ds: Dataset, y, w, mult, cfg: Settings, prior=None):
 
 
 def predict_rows(ds: Dataset, alpha, beta, rows):
-    a = alpha[ds.ridx[rows]]
-    return np.where(np.isfinite(a), a, 1.0) * (ds.X[rows] @ beta)
+    every = rows.dtype == bool and rows.all()
+    a = alpha[ds.ridx] if every else alpha[ds.ridx[rows]]
+    return np.where(np.isfinite(a), a, 1.0) * ((ds.X if every else ds.X[rows]) @ beta)
 
 
 # ---------------------------------------------------------------------------
@@ -1582,12 +1741,15 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
         f"{ds0.info['regions']} Regions, {ds0.info['rows_used']} rows")
 
     # 1. Carbon and spend by bucket, and by month
-    cm = carbon.assign(month=carbon["month"].astype(str).str[:7])
+    cm = carbon.assign(month=carbon["month"].astype(str).str[:7], bucket=carbon["bucket"].astype(str))
     cm = cm[cm["month"].isin(ds0.months) & (cm["model_version"].fillna("").astype(str) == ds0.model_version)]
-    sm = spend.assign(month=spend["month"].astype(str).str[:7], bucket=spend["service"].map(bucket_of))
-    sm = sm[sm["month"].isin(ds0.months)]
+    sm = pd.DataFrame({"month": _cat(spend["month"], lambda x: _text(x)[:7]), "service": _cat(spend["service"], _text),
+                       "bucket": _cat(spend["service"], bucket_of), "spend_usd": spend["spend_usd"].astype(float)})
+    if "component" in spend:
+        sm["component"] = _cat(spend["component"], _text)
+    sm = sm[sm["month"].isin(ds0.months).to_numpy()]
     kg = cm.pivot_table(index="month", columns="bucket", values="total_lbm_kg", aggfunc="sum").reindex(columns=BUCKETS)
-    usd = sm.pivot_table(index="month", columns="bucket", values="spend_usd", aggfunc="sum").reindex(columns=BUCKETS)
+    usd = sm.groupby(["month", "bucket"], observed=True)["spend_usd"].sum().unstack().reindex(index=kg.index, columns=BUCKETS)
     say("\n1. Carbon (total LBM) and list-price spend by bucket")
     say(f"   {'bucket':<11}{'tCO2e':>9}{'share':>7}{'list $k':>10}{'share':>7}{'kg/$':>8}")
     for b in BUCKETS:
@@ -1600,7 +1762,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
                                          for b in BUCKETS))
     for svc in SERVICE_COMPONENTS:
         if "component" in sm:
-            mix = sm[sm["service"] == svc].groupby(sm["component"].fillna(""))["spend_usd"].sum()
+            mix = sm[(sm["service"] == svc).to_numpy()].groupby("component", observed=True)["spend_usd"].sum()
             if mix.sum() > 0 and (mix.index != "").any():
                 say(f"   {svc} spend by component: " + ", ".join(
                     f"{c or '?'} {100 * v / mix.sum():.0f}%" for c, v in mix.sort_values(ascending=False).items()))
@@ -1608,26 +1770,31 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
     # 2. The same data fitted several ways
     say("\n2. Fit options (in-sample WAPE of account totals; holdout = Other bucket on held-out accounts)")
     say(f"   {'features':<34}{'weights':>8}{'EC2':>7}{'S3':>7}{'Other':>7}{'holdout':>9}{'baseline':>9}{'gain':>7}")
-    results, has_components = [], "component" in spend and spend["component"].fillna("").ne("").any()
+    results, best = [], None
+    has_components = "component" in sm and (sm["component"] != "").any()
     for label, comp, cross in DIAGNOSE_SPECS:
         if comp and not has_components:
             say(f"   {label:<34} skipped: spend.csv has no component column (rerun pull)")
             continue
+        ds = ds0 if not comp else prepare(carbon, spend, replace(cfg, components=comp, cross_bucket=cross))
         for power in DIAGNOSE_POWERS:
             c = replace(cfg, components=comp, cross_bucket=cross, weight_power=power, bootstrap=0)
-            ds = ds0 if not comp else prepare(carbon, spend, c)
             w = _weights(ds, c)
             full = np.ones(len(ds.row_spend))
             fits = {g: fit_group(ds, y, w, full, c) for g, y in ds.targets.items()}
             cal = calibration(ds, fits, ("EC2", "S3", "Other"))
             cv = cross_validate(ds, c, w)["total_lbm"]
-            results.append((label, power, ds, fits, cv))
+            results.append((label, power, cv))
+            score = cv["improvement"] if np.isfinite(cv["improvement"]) else -1e9
+            if best is None or score > best[0]:
+                best = (score, label, power, ds, fits)
+            del fits
             say(f"   {label:<34}{power:8.1f}{pct(cal.get('EC2')):>7}{pct(cal.get('S3')):>7}{pct(cal.get('Other')):>7}"
                 f"{pct(cv['other_wape_model']):>9}{pct(cv['other_wape_baseline']):>9}{pct(cv['improvement']):>7}")
             log.info("Diagnose: %s, weight power %.1f done", label, power)
 
     # 3. Coefficients of the option that does best on held-out accounts
-    label, power, ds, fits, cv = max(results, key=lambda r: r[4]["improvement"] if np.isfinite(r[4]["improvement"]) else -1e9)
+    _, label, power, ds, fits = best
     say(f"\n3. Coefficients, best option: {label}, weights {power:.1f} (kg per list-price $, at alpha = 1)")
     say(f"   {'feature':<36}{'bucket':<11}{'share':>7}{'accts':>7}{'scope2':>9}{'s1+3':>9}{'total':>9}")
     fst = ds.feature_stats.set_index("feature")
@@ -1640,7 +1807,8 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
         b2, b13 = betas.get("scope2_lbm", float("nan")), betas.get("scope1_3_lbm", float("nan"))
         say(f"   {f:<36}{ds.feature_bucket[j]:<11}{pct(fst.loc[f, 'share_of_bucket']):>7}{int(fst.loc[f, 'n_accounts']):7d}"
             f"{b2:9.4f}{b13:9.4f}{sum(betas.values()):9.4f}")
-    tail = sm[(sm["bucket"] == "Other") & ~sm["service"].isin(ds.features)].groupby("service")["spend_usd"].sum()
+    tail = sm[((sm["bucket"] == "Other") & ~sm["service"].isin(ds.features)).to_numpy()].groupby(
+        "service", observed=True)["spend_usd"].sum()
     if tail.sum() > 0:
         say("   LONG_TAIL holds: " + ", ".join(f"{s} {100 * v / tail.sum():.0f}%" for s, v in tail.nlargest(10).items()))
     rs = pd.Series(ds.row_spend).groupby(ds.ridx).sum().sort_values(ascending=False)
@@ -2298,14 +2466,14 @@ def main(argv=None):
         if not args.skip_carbon:
             pull_carbon(session, args.start, args.end).to_csv(args.out / "carbon.csv", index=False)
         if args.source == "ce":
-            spend = pull_spend_ce(session, args.start, args.end, args.price_cache,
-                                  args.out / "checkpoint", args.workers, args.fresh, args.out / "unpriced.csv")
+            pull_spend_ce(session, args.start, args.end, args.price_cache, args.out / "checkpoint", args.workers,
+                          args.fresh, args.out / "unpriced.csv", spend_path=args.out / "spend.csv")
         else:
             if not args.focus_table:
                 raise SystemExit("--focus-table is required with --source focus")
             athena = {"database": args.athena_database, "workgroup": args.athena_workgroup, "output": args.athena_output}
             spend = pull_spend_focus(args.focus_table, args.start, args.end, args.engine, args.focus_where, session, athena)
-        spend.to_csv(args.out / "spend.csv", index=False)
+            spend.to_csv(args.out / "spend.csv", index=False)
         log.info("Wrote %s", args.out)
 
     elif args.cmd == "fit":
