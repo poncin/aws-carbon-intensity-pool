@@ -187,7 +187,7 @@ def pull_carbon(session, start: str, end: str) -> pd.DataFrame:
         for r in resp.get("Results", []):
             dims = r.get("DimensionsValues", {})
             row = {
-                "month": r["TimePeriod"]["Start"][:7],
+                "month": pd.Timestamp(r["TimePeriod"]["Start"]).strftime("%Y-%m"),
                 "account_id": str(dims.get("USAGE_ACCOUNT_ID", "")).zfill(12),
                 "region": norm_region(dims.get("REGION")),
                 "service_reported": dims.get("SERVICE", ""),
@@ -214,12 +214,25 @@ def pull_carbon(session, start: str, end: str) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 CE_RECORD_TYPES = {"usage", "savingsplancoveredusage", "discountedusage"}  # all usage, whatever covers it
-SUPPORT_CODE_RE = re.compile(r"^AWS.*Support", re.IGNORECASE)
+SUPPORT_SERVICE_RE = re.compile(r"support", re.IGNORECASE)  # AWS Support plans carry no carbon
+DATA_TRANSFER_RE = re.compile(r"DataTransfer|Bytes$")  # often priced under AWSDataTransfer, not their service
 PRICE_BATCH = 25  # usage types per Price List request
+
+# Cost Explorer service names that differ from the Price List's own service names.
+# Add an entry here when `pull` reports a service without a Price List code.
+CE_SERVICE_CODES = {
+    "Amazon Elastic Compute Cloud - Compute": "AmazonEC2",
+    "EC2 - Other": "AmazonEC2",  # EBS, NAT Gateway, Elastic IPs, EC2 data transfer
+}
 
 
 def _norm_label(value: str) -> str:
     return re.sub(r"[^a-z]", "", str(value).lower())
+
+
+def _norm_service_name(name: str) -> str:
+    n = re.sub(r"^(amazon|aws)\s*", "", str(name).strip().lower())
+    return re.sub(r"[^a-z0-9]", "", n)
 
 
 def _and(*exprs):
@@ -256,12 +269,56 @@ def _ce_groups(ce, tp: dict, flt, group_keys, metrics):
             kw["NextPageToken"] = token
         resp = ce.get_cost_and_usage(**kw)
         for t in resp.get("ResultsByTime", []):
-            month = t["TimePeriod"]["Start"][:7]
+            month = str(t["TimePeriod"]["Start"])[:7]
             for g in t.get("Groups", []):
                 yield month, tuple(g["Keys"]), {m: float(g["Metrics"][m]["Amount"]) for m in metrics}
         token = resp.get("NextPageToken")
         if not token:
             return
+
+
+def price_list_service_codes(session, cache_path: Path | None = None) -> dict:
+    """{normalized service name: Price List service code}, from the Price List's own service names."""
+    from botocore.exceptions import ClientError
+
+    if cache_path and cache_path.exists():
+        return json.loads(cache_path.read_text())
+    log.info("Reading the Price List's service names (once; cached for later runs)")
+    pricing = session.client("pricing", region_name="us-east-1", config=_boto_config())
+    services, token = [], None
+    while True:
+        kw = {"FormatVersion": "aws_v1", "MaxResults": 100}
+        if token:
+            kw["NextToken"] = token
+        resp = pricing.describe_services(**kw)
+        services += [(s["ServiceCode"], "servicename" in s.get("AttributeNames", [])) for s in resp.get("Services", [])]
+        token = resp.get("NextToken")
+        if not token:
+            break
+    out = {}
+    for code, has_name in services:
+        out.setdefault(_norm_service_name(code), code)
+        if not has_name:
+            continue
+        token = None
+        while True:
+            kw = {"ServiceCode": code, "AttributeName": "servicename", "MaxResults": 100}
+            if token:
+                kw["NextToken"] = token
+            try:
+                resp = pricing.get_attribute_values(**kw)
+            except ClientError:
+                break
+            for v in resp.get("AttributeValues", []):
+                out[_norm_service_name(v["Value"])] = code
+            token = resp.get("NextToken")
+            if not token:
+                break
+    log.info("Price List: %d service codes, %d service names", len(services), len(out))
+    if cache_path:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(out, sort_keys=True))
+    return out
 
 
 def _price_lookup_name(usage_type: str) -> str:
@@ -286,7 +343,8 @@ def public_prices(session, wanted: dict, cache_path: Path | None = None) -> dict
     """{(service code, usage type): public on-demand USD per unit, or None}.
 
     For a usage type sold under several products (operating systems, database engines,
-    pre-installed software), the lowest price is kept: licenses carry no carbon.
+    pre-installed software), the lowest price is kept: licenses carry no carbon. Data transfer
+    usage types not found under their own service are looked up under AWSDataTransfer.
     """
     from botocore.exceptions import ClientError
 
@@ -295,13 +353,10 @@ def public_prices(session, wanted: dict, cache_path: Path | None = None) -> dict
         cache = json.loads(cache_path.read_text())
     pricing = session.client("pricing", region_name="us-east-1", config=_boto_config())
     calls = 0
-    for code in sorted(wanted):
-        lookups = {}
-        for ut in wanted[code]:
-            key = f"{code}|{ut}"
-            if key not in cache:
-                lookups.setdefault(_price_lookup_name(ut), []).append(key)
-        names, found, failed = sorted(lookups), {}, False
+
+    def query(code, names):
+        nonlocal calls
+        found = {}
         for i in range(0, len(names), PRICE_BATCH):
             batch, token = names[i:i + PRICE_BATCH], None
             while True:
@@ -313,8 +368,7 @@ def public_prices(session, wanted: dict, cache_path: Path | None = None) -> dict
                     resp = pricing.get_products(**kw)
                 except ClientError as err:
                     log.warning("Price List has no prices for %s (%s)", code, err.response["Error"]["Code"])
-                    failed = True
-                    break
+                    return found
                 calls += 1
                 for item in resp.get("PriceList", []):
                     doc = json.loads(item) if isinstance(item, str) else item
@@ -325,9 +379,24 @@ def public_prices(session, wanted: dict, cache_path: Path | None = None) -> dict
                 token = resp.get("NextToken")
                 if not token:
                     break
-            if failed:
-                break
+        return found
+
+    transfer = {}
+    for code in sorted(wanted):
+        lookups = {}
+        for ut in wanted[code]:
+            key = f"{code}|{ut}"
+            if key not in cache:
+                lookups.setdefault(_price_lookup_name(ut), []).append(key)
+        found = query(code, sorted(lookups)) if lookups else {}
         for name, keys in lookups.items():
+            for key in keys:
+                cache[key] = found.get(name)
+            if found.get(name) is None and DATA_TRANSFER_RE.search(name) and code != "AWSDataTransfer":
+                transfer.setdefault(name, []).extend(keys)
+    if transfer:
+        found = query("AWSDataTransfer", sorted(transfer))
+        for name, keys in transfer.items():
             for key in keys:
                 cache[key] = found.get(name)
     if cache_path:
@@ -341,9 +410,10 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None)
     """Usage quantities from Cost Explorer, valued at public on-demand prices.
 
     Covers on-demand, Savings Plan and Reserved Instance covered usage alike, so discounts and
-    commitments neither distort the coefficients nor leak through them. Usage with no public
-    price keeps its billed cost and is reported; a model is exportable when at least 95% of
-    its spend is at list price.
+    commitments neither distort the coefficients nor leak through them. Services are keyed by
+    their Price List service code (AmazonEC2, AmazonRDS...), the same product codes FOCUS and the
+    carbon data use. Usage with no public price keeps its billed cost and is reported; a model
+    is exportable when at least 95% of its spend is at list price.
     """
     from botocore.exceptions import ClientError
 
@@ -354,16 +424,24 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None)
     if not record_types:
         raise SystemExit("Cost Explorer shows no usage record type for this period.")
     log.info("Usage record types: %s", ", ".join(record_types))
-    base = _and(_dim("RECORD_TYPE", record_types), _dim("BILLING_ENTITY", ["AWS"]))  # AWS, not Marketplace
+    rt = _dim("RECORD_TYPE", record_types)
+    base = _and(rt, _dim("BILLING_ENTITY", ["AWS"]))  # AWS, not AWS Marketplace
     try:
-        codes = _ce_dimension_values(ce, "SERVICE_CODE", tp, base)
+        services = _ce_dimension_values(ce, "SERVICE", tp, base)
     except ClientError as err:
         if err.response["Error"]["Code"] != "ValidationException":
             raise
-        log.warning("BILLING_ENTITY filter refused; check the largest Other services for Marketplace products")
-        base = _dim("RECORD_TYPE", record_types)
-        codes = _ce_dimension_values(ce, "SERVICE_CODE", tp, base)
-    codes = sorted(c for c in codes if not SUPPORT_CODE_RE.match(c))
+        log.warning("BILLING_ENTITY filter refused (%s); check the largest Other services for Marketplace products",
+                    err.response["Error"].get("Message", ""))
+        base = rt
+        services = _ce_dimension_values(ce, "SERVICE", tp, base)
+    services = sorted(x for x in services if not SUPPORT_SERVICE_RE.search(x))
+
+    names = price_list_service_codes(session, cache_path.with_name("service_codes.json") if cache_path else None)
+    code_of = {x: CE_SERVICE_CODES.get(x) or names.get(_norm_service_name(x)) for x in services}
+    unmapped = [x for x in services if not code_of[x]]
+    if unmapped:
+        log.warning("No Price List code for %d services; their billed cost is kept: %s", len(unmapped), ", ".join(unmapped))
 
     # Usage types are Region-specific (EUW3-BoxUsage...); learn which Region each belongs to
     regions = _ce_dimension_values(ce, "REGION", tp, base)
@@ -373,29 +451,31 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None)
             seen.setdefault(ut, set()).add(r)
     ambiguous = {ut for ut, rs in seen.items() if len(rs) > 1}
     log.info("Cost Explorer: %d services, %d Regions, %d usage types (%d in several Regions)",
-             len(codes), len(regions), len(seen), len(ambiguous))
+             len(services), len(regions), len(seen), len(ambiguous))
 
     metrics = ["UsageQuantity", "UnblendedCost"]
     rows = []
-    for i, code in enumerate(codes, 1):
-        flt = _and(base, _dim("SERVICE_CODE", [code]))
+    for i, name in enumerate(services, 1):
+        key = code_of[name] or name
+        flt = _and(base, _dim("SERVICE", [name]))
         multi = set()
         for month, (account, ut), m in _ce_groups(ce, tp, flt, ["LINKED_ACCOUNT", "USAGE_TYPE"], metrics):
             if ut in ambiguous:
                 multi.add(ut)
                 continue
             region = next(iter(seen.get(ut, {"global"})))
-            rows.append((month, account, region, code, ut, m["UsageQuantity"], m["UnblendedCost"]))
+            rows.append((month, account, region, key, ut, m["UsageQuantity"], m["UnblendedCost"]))
         for r in sorted(set().union(*(seen[u] for u in multi))) if multi else []:
             uts = sorted(u for u in multi if r in seen[u])
-            flt_r = _and(base, _dim("SERVICE_CODE", [code]), _dim("REGION", [r]), _dim("USAGE_TYPE", uts))
+            flt_r = _and(base, _dim("SERVICE", [name]), _dim("REGION", [r]), _dim("USAGE_TYPE", uts))
             for month, (account, ut), m in _ce_groups(ce, tp, flt_r, ["LINKED_ACCOUNT", "USAGE_TYPE"], metrics):
-                rows.append((month, account, r, code, ut, m["UsageQuantity"], m["UnblendedCost"]))
-        if i % 10 == 0 or i == len(codes):
-            log.info("Cost Explorer: %d/%d services done", i, len(codes))
+                rows.append((month, account, r, key, ut, m["UsageQuantity"], m["UnblendedCost"]))
+        if i % 10 == 0 or i == len(services):
+            log.info("Cost Explorer: %d/%d services done", i, len(services))
 
     df = pd.DataFrame(rows, columns=["month", "account_id", "region", "service", "usage_type", "quantity", "billed_usd"])
-    wanted = df.groupby("service")["usage_type"].agg(lambda u: set(u)).to_dict()
+    codes = {c for c in code_of.values() if c}
+    wanted = df[df["service"].isin(codes)].groupby("service")["usage_type"].agg(lambda u: set(u)).to_dict()
     prices = public_prices(session, wanted, cache_path)
     df["unit_price"] = [prices.get((c, u)) for c, u in zip(df["service"], df["usage_type"])]
     priced = df["unit_price"].notna() & (df["quantity"] > 0)
@@ -411,7 +491,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None)
     gaps = df[~priced].groupby(["service", "usage_type"])["billed_usd"].sum().nlargest(10)
     if len(gaps):
         log.info("Largest usage without a public price: %s",
-                 ", ".join(f"{s}/{u} ${v:,.0f}" for (s, u), v in gaps.items()))
+                 ", ".join(f"{a}/{b} ${v:,.0f}" for (a, b), v in gaps.items()))
     df["region"] = df["region"].map(norm_region)
     df["account_id"] = df["account_id"].astype(str).str.zfill(12)
     out = df.groupby(["month", "account_id", "region", "service", "price_basis"], as_index=False)[
