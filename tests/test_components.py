@@ -231,3 +231,14 @@ def test_diagnose_finds_a_service_reported_under_another_bucket():
     own, every = (next(line for line in report.splitlines() if line.strip().startswith(label))
                   for label in ("own bucket", "every service"))
     assert float(every.split()[3].rstrip("%")) < float(own.split()[4].rstrip("%"))  # EC2 holdout error drops
+
+
+def test_bedrock_keeps_its_own_coefficient_however_small():
+    carbon, spend = make_data(n_accounts=120)
+    few = spend[spend["service"] == "AWSConfig"].drop_duplicates("account_id").head(4)
+    extra = pd.concat([few.assign(service="AmazonBedrock", spend_usd=20.0),
+                       few.assign(service="AmazonBedrockAgentCore", spend_usd=5.0),
+                       few.assign(service="AmazonTinyService", spend_usd=5.0)])
+    ds = m.prepare(carbon, pd.concat([spend, extra], ignore_index=True), m.Settings(bootstrap=0))
+    assert {"AmazonBedrock", "AmazonBedrockAgentCore"} <= set(ds.features)
+    assert "AmazonTinyService" not in ds.features and m.LONG_TAIL in ds.features

@@ -273,6 +273,10 @@ NO_CARBON_SERVICE_RE = re.compile(r"support|countdown", re.IGNORECASE)
 # by the AWS Marketplace entity, so outside the AWS-billed pull, yet their carbon is in the account's Other bucket
 MARKETPLACE_RE = re.compile(r"Bedrock", re.IGNORECASE)
 MARKETPLACE_FEATURE = "BedrockMarketplace"
+# Services that keep a coefficient of their own however small their spend: AWS allocates Bedrock's GPU
+# emissions by the account's AWS-billed Bedrock spend, at tens of kg per dollar, so in the long tail they
+# would distort every other service
+ALWAYS_OWN_RE = re.compile(r"Bedrock", re.IGNORECASE)
 LIST_BASES = ("list", "marketplace")  # marketplace: billed at the model's published per-token price
 PRICE_VALUE_MAX = 1000  # characters per Price List filter value; the API allows 1,024
 PRICE_CACHE_VERSION = 2
@@ -1343,7 +1347,8 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     stats.index = stats.index.astype(str)
     stats["share"] = stats["spend"] / max(stats["spend"].sum(), 1e-12)
     keep = set(stats.index[(stats["share"] >= cfg.coverage) & (stats["n_accounts"] >= cfg.min_accounts)])
-    keep |= (set(keep_services) | {MARKETPLACE_FEATURE}) & set(stats.index)  # GPU models: never in the long tail
+    keep |= set(keep_services) & set(stats.index)
+    keep |= {x for x in stats.index if ALWAYS_OWN_RE.search(x)}  # Bedrock and its models: never in the long tail
     del other
 
     # EC2 and S3 usage components; a small one joins its service's "other" component
