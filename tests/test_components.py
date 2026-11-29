@@ -323,11 +323,11 @@ def test_other_by_account_meets_carbon_reported_in_another_region():
     assert wape_acc < 0.05 < wape_row
 
 
-def test_bedrock_gets_a_coefficient_per_region():
-    """Bedrock at 35 kg/$ in eu-west-1 and 1 kg/$ in eu-west-3, as on real data (Ireland against Frankfurt)."""
+def bedrock_by_region(per=None):
+    """make_data plus Bedrock at different kg/$ by Region, reported where billed."""
     carbon, spend = make_data(n_accounts=200)
     months = sorted(spend["month"].unique())
-    per = {"eu-west-1": 35.0, "eu-west-3": 1.0}
+    per = per or {"eu-west-1": 35.0, "eu-west-3": 1.0}
     add_s, add_c = [], []
     for r, kg in per.items():
         users = sorted(spend.loc[spend["region"] == r, "account_id"].unique())[:30]
@@ -341,6 +341,13 @@ def test_bedrock_gets_a_coefficient_per_region():
                                          "scope1_kg", "scope3_lbm_kg", "total_lbm_kg"])
     carbon2 = pd.concat([carbon, extra]).groupby(["month", "account_id", "region", "bucket", "model_version"],
                                                 as_index=False).sum()
+    return carbon2, spend2
+
+
+def test_bedrock_gets_a_coefficient_per_region():
+    """Bedrock at 35 kg/$ in eu-west-1 and 1 kg/$ in eu-west-3, as on real data (Ireland against Frankfurt)."""
+    per = {"eu-west-1": 35.0, "eu-west-3": 1.0}
+    carbon2, spend2 = bedrock_by_region(per)
     cfg = m.Settings(bootstrap=0)
     ds = m.prepare(carbon2, spend2, cfg)
     assert {"AmazonBedrock/eu-west-1", "AmazonBedrock/eu-west-3"} <= set(ds.features)
@@ -353,3 +360,20 @@ def test_bedrock_gets_a_coefficient_per_region():
     k1, k3 = ds.regions.index("eu-west-1@Other"), ds.regions.index("eu-west-3@Other")
     true = ALPHA["eu-west-3"][0] / ALPHA["eu-west-1"][0]  # scope 2: the other services' Region ratio stays right
     assert fits["scope2_lbm"][0][k3] / fits["scope2_lbm"][0][k1] == pytest.approx(true, rel=0.2)
+
+
+def test_bedrock_in_a_region_without_its_own_coefficient_spans_the_known_ones(tmp_path):
+    carbon, spend = bedrock_by_region()
+    carbon.to_csv(tmp_path / "carbon.csv", index=False)
+    spend.to_csv(tmp_path / "spend.csv", index=False)
+    m.main(["fit", "--data", str(tmp_path), "--out", str(tmp_path / "model"), "--bootstrap", "30", "--folds", "3",
+            "--months", "0"])
+    model = json.loads((tmp_path / "model" / "model.json").read_text())
+    project = pd.DataFrame({"region": ["eu-west-1", "eu-west-3", "us-east-1"], "service": ["AmazonBedrock"] * 3,
+                            "monthly_spend_usd": [1000.0] * 3})
+    est = m.predict_project(model, project).set_index("region")
+    assert est.loc["eu-west-1", "total_kg"] == pytest.approx(35000, rel=0.1)
+    assert est.loc["eu-west-3", "total_kg"] == pytest.approx(1000, rel=0.2)
+    unseen = est.loc["us-east-1"]  # half the spend in each: the average, with a band spanning both
+    assert unseen["total_kg"] == pytest.approx(18000, rel=0.15)
+    assert unseen["total_kg_p5"] < 2000 and unseen["total_kg_p95"] > 30000

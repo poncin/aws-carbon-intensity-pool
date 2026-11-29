@@ -1215,7 +1215,7 @@ def pull_spend_focus(table, start, end, engine="databricks", extra_where=None, s
 class Settings:
     model_version: str | None = None
     months: int | None = 12
-    coverage: float = 0.01
+    coverage: float = 0.003
     min_accounts: int = 10
     min_spend: float = 10.0
     ridge: float = 1e-3
@@ -2244,7 +2244,8 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
         b2, b13 = betas.get("scope2_lbm", float("nan")), betas.get("scope1_3_lbm", float("nan"))
         say(f"   {f:<36}{ds.feature_bucket[j]:<11}{pct(fst.loc[f, 'share_of_bucket']):>7}{int(fst.loc[f, 'n_accounts']):7d}"
             f"{b2:9.4f}{b13:9.4f}{sum(betas.values()):9.4f}")
-    tail = sm[((sm["bucket"] == "Other") & ~sm["service"].isin(ds.features)).to_numpy()].groupby(
+    own = set(ds.features) | {f.split("/", 1)[0] for f in ds.features if "/" in f}  # per-Region ones too
+    tail = sm[((sm["bucket"] == "Other") & ~sm["service"].isin(own)).to_numpy()].groupby(
         "service", observed=True)["spend_usd"].sum()
     if tail.sum() > 0:
         say("   LONG_TAIL holds: " + ", ".join(f"{s} {100 * v / tail.sum():.0f}%" for s, v in tail.nlargest(10).items()))
@@ -2368,8 +2369,23 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
         spend = float(line["monthly_spend_usd"])
         row = {"region": region, "service": service, "monthly_spend_usd": spend}
         regional = {f.split("/", 1)[1]: f for f in feats if "/" in f and f.split("/", 1)[0] == service}
+        named = {r: f for r, f in regional.items() if r != REGIONAL_OTHER}
+        mixture = None  # for a per-Region service in a Region without its own: a Region drawn per bootstrap draw
         if service not in bases and region in regional:  # a service with a coefficient per Region
             parts = [(regional[region], 1.0)]
+        elif service not in bases and named:
+            # not the pooled small Regions: they rest on a few accounts. Your Regions' average, by spend, and
+            # a band spanning them, since AWS's figure for an unseen Region can sit anywhere among them
+            shares = mixes.get(service, {})
+            w = np.array([shares.get(f, 0.0) for f in named.values()], float)
+            w = w / w.sum() if w.sum() > 0 else np.full(len(named), 1.0 / len(named))
+            parts = list(zip(named.values(), w))
+            nd0 = len(next(iter(model["groups"].values()))["beta_draws"])
+            mixture = rng.choice(len(parts), size=nd0, p=w) if nd0 else None
+            kgs = ", ".join(f"{r} {sum(gp['beta'][feats[f]] for gp in model['groups'].values()):.2f}"
+                            for r, f in named.items())
+            warn(f"'{service}' has no coefficient of its own in {region}; using your Regions' spend-weighted average "
+                 f"({kgs} kg per $ at multiplier 1): AWS's figure there may be far from it")
         elif service not in bases and REGIONAL_OTHER in regional:
             parts = [(regional[REGIONAL_OTHER], 1.0)]
         elif service in mixes and service not in bases:  # components, or Regions, by your own mix
@@ -2390,7 +2406,8 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
                 kind = "none" if global_only else ("other" if split and bucket_of(feature) == "Other" else "main")
                 acc[kind][0] += value
                 acc[kind][1] = acc[kind][1] + draws
-            for base, weight in parts:
+            for k, (base, weight) in enumerate(parts):
+                dw = (mixture == k).astype(float) if mixture is not None else weight  # weight of each draw
                 own = [f for f in feats if feature_base(f) == base]  # one per bucket it is reported in
                 extra = [s for s in pooled if feature_base(s) == base and s not in feats]
                 used = own
@@ -2406,13 +2423,13 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
                         raise SystemExit(f"Unknown service '{base}' for bucket {bucket}; use one of {known}")
                 for f in used:
                     j = feats[f]
-                    add(f, weight * p["beta"][j], weight * np.array([d[j] for d in p["beta_draws"]], float),
+                    add(f, weight * p["beta"][j], dw * np.array([d[j] for d in p["beta_draws"]], float),
                         regionless.get(f))
                     line_features.add(f)
                     sources.add("own" if f != LONG_TAIL else "long tail")
                 for s in extra:
                     q = pooled[s]
-                    add(s, weight * q["beta"], weight * q["beta"] * np.exp(rng.normal(0, q["log_sd"], nd)),
+                    add(s, weight * q["beta"], dw * q["beta"] * np.exp(rng.normal(0, q["log_sd"], nd)),
                         q.get("global_only"))
                     sources.add("pooled")
                     warn(f"'{s}': no data of your own, using the pooled coefficient")
