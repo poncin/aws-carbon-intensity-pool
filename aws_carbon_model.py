@@ -10,8 +10,9 @@ service (beta, kgCO2e per list-price USD) and a multiplier per Region (alpha):
         = alpha[region] * sum_{s in bucket} beta[s] * list_spend[account, region, month, s]
 
 The target comes from the AWS Sustainability API, which reports EC2, S3 and CloudFront
-separately and every other service as "Other". Spend comes from a FOCUS export (ListCost,
-public list prices only). Two scope groups are fitted separately: Scope 2 location-based,
+separately and every other service as "Other". Spend is always at public list price: either
+Cost Explorer usage quantities priced with the AWS Price List API (default, APIs only), or
+a FOCUS export's ListCost. Two scope groups are fitted separately: Scope 2 location-based,
 and Scope 1 + Scope 3 location-based.
 
 Companies can share their coefficients (never their spend) as a contribution file. The
@@ -19,7 +20,7 @@ files are pooled with a random-effects model on the log scale, and the pooled va
 fed back to each company as a prior that mainly helps services it has little data on.
 
 Subcommands
-  pull       download carbon (AWS Sustainability API) and list-price spend (FOCUS) into CSVs
+  pull       download carbon (AWS Sustainability API) and list-price spend into CSVs
   fit        fit, validate on held-out accounts, write model/ files (optionally --prior)
   predict    estimate a project's monthly emissions from forecast list-price spend
   export     write the shareable contribution file: coefficients only, no spend
@@ -28,15 +29,16 @@ Subcommands
   simulate   write synthetic data for one or several companies, to test the pipeline
 
 Examples
-  python aws_carbon_model.py pull --start 2025-11 --end 2026-10 --focus-table finops.focus.aws
+  python aws_carbon_model.py pull --start 2025-11 --end 2026-10
   python aws_carbon_model.py fit --data data --out model
   python aws_carbon_model.py export --model model/model.json --contributor acme-energy
   python aws_carbon_model.py combine contributions/v3.0.1/*.json --out pooled/v3.0.1/prior.json
   python aws_carbon_model.py fit --data data --out model --prior pooled/v3.0.1/prior.json --self acme-energy
   python aws_carbon_model.py predict --model model/model.json --project examples/project.csv
 
-Requirements: Python 3.9+, numpy, pandas, scipy. `pull` also needs boto3, and
-databricks-sql-connector when it queries Databricks from outside a notebook.
+Requirements: Python 3.9+, numpy, pandas, scipy. `pull` also needs a recent boto3, and
+databricks-sql-connector when it queries FOCUS in Databricks from outside a notebook.
+Run `pull` from the AWS Organizations management (payer) account.
 """
 from __future__ import annotations
 
@@ -95,6 +97,7 @@ FOCUS_COLUMNS = {
     "charge_class": "ChargeClass",
 }
 FOCUS_PROVIDERS = ("AWS", "AMAZON WEB SERVICES")  # compared upper-case
+LIST_SHARE_MIN = 0.95  # share of spend at public list price needed to export a model
 
 CONTRIBUTOR_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,39}$")
 REGION_RE = re.compile(r"^[a-z0-9-]+$")
@@ -204,6 +207,219 @@ def pull_carbon(session, start: str, end: str) -> pd.DataFrame:
     df["bucket"] = df["service_reported"].map(bucket_of)
     log.info("Services reported by AWS Sustainability: %s", ", ".join(map(str, sorted(df["service_reported"].unique()))))
     return df.groupby(["month", "account_id", "region", "bucket", "model_version"], as_index=False)[CARBON_COLS].sum()
+
+
+# ---------------------------------------------------------------------------
+# Pull: Cost Explorer usage, priced at public list prices (Price List API)
+# ---------------------------------------------------------------------------
+
+CE_RECORD_TYPES = {"usage", "savingsplancoveredusage", "discountedusage"}  # all usage, whatever covers it
+SUPPORT_CODE_RE = re.compile(r"^AWS.*Support", re.IGNORECASE)
+PRICE_BATCH = 25  # usage types per Price List request
+
+
+def _norm_label(value: str) -> str:
+    return re.sub(r"[^a-z]", "", str(value).lower())
+
+
+def _and(*exprs):
+    exprs = [e for e in exprs if e]
+    return exprs[0] if len(exprs) == 1 else {"And": list(exprs)}
+
+
+def _dim(key, values):
+    return {"Dimensions": {"Key": key, "Values": list(values)}}
+
+
+def _ce_dimension_values(ce, key: str, tp: dict, flt=None) -> list[str]:
+    values, token = [], None
+    while True:
+        kw = {"TimePeriod": tp, "Dimension": key, "Context": "COST_AND_USAGE"}
+        if flt:
+            kw["Filter"] = flt
+        if token:
+            kw["NextPageToken"] = token
+        resp = ce.get_dimension_values(**kw)
+        values += [d["Value"] for d in resp.get("DimensionValues", [])]
+        token = resp.get("NextPageToken")
+        if not token:
+            return values
+
+
+def _ce_groups(ce, tp: dict, flt, group_keys, metrics):
+    """Yield (month, keys, {metric: amount}) from GetCostAndUsage, all pages."""
+    token = None
+    while True:
+        kw = {"TimePeriod": tp, "Granularity": "MONTHLY", "Metrics": metrics, "Filter": flt,
+              "GroupBy": [{"Type": "DIMENSION", "Key": k} for k in group_keys]}
+        if token:
+            kw["NextPageToken"] = token
+        resp = ce.get_cost_and_usage(**kw)
+        for t in resp.get("ResultsByTime", []):
+            month = t["TimePeriod"]["Start"][:7]
+            for g in t.get("Groups", []):
+                yield month, tuple(g["Keys"]), {m: float(g["Metrics"][m]["Amount"]) for m in metrics}
+        token = resp.get("NextPageToken")
+        if not token:
+            return
+
+
+def _price_lookup_name(usage_type: str) -> str:
+    """Spot usage has no list price: price it at the matching on-demand instance."""
+    return usage_type.replace("SpotUsage", "BoxUsage")
+
+
+def _on_demand_price(terms: dict) -> float | None:
+    """Lowest positive on-demand unit price in USD; for tiered prices, the first paid tier."""
+    best = None
+    for term in terms.get("OnDemand", {}).values():
+        dims = sorted(term.get("priceDimensions", {}).values(), key=lambda d: float(d.get("beginRange") or 0))
+        for d in dims:
+            usd = float(d.get("pricePerUnit", {}).get("USD") or 0)
+            if usd > 0:
+                best = usd if best is None else min(best, usd)
+                break
+    return best
+
+
+def public_prices(session, wanted: dict, cache_path: Path | None = None) -> dict:
+    """{(service code, usage type): public on-demand USD per unit, or None}.
+
+    For a usage type sold under several products (operating systems, database engines,
+    pre-installed software), the lowest price is kept: licenses carry no carbon.
+    """
+    from botocore.exceptions import ClientError
+
+    cache = {}
+    if cache_path and cache_path.exists():
+        cache = json.loads(cache_path.read_text())
+    pricing = session.client("pricing", region_name="us-east-1", config=_boto_config())
+    calls = 0
+    for code in sorted(wanted):
+        lookups = {}
+        for ut in wanted[code]:
+            key = f"{code}|{ut}"
+            if key not in cache:
+                lookups.setdefault(_price_lookup_name(ut), []).append(key)
+        names, found, failed = sorted(lookups), {}, False
+        for i in range(0, len(names), PRICE_BATCH):
+            batch, token = names[i:i + PRICE_BATCH], None
+            while True:
+                kw = {"ServiceCode": code, "FormatVersion": "aws_v1", "MaxResults": 100,
+                      "Filters": [{"Type": "ANY_OF", "Field": "usagetype", "Value": ",".join(batch)}]}
+                if token:
+                    kw["NextToken"] = token
+                try:
+                    resp = pricing.get_products(**kw)
+                except ClientError as err:
+                    log.warning("Price List has no prices for %s (%s)", code, err.response["Error"]["Code"])
+                    failed = True
+                    break
+                calls += 1
+                for item in resp.get("PriceList", []):
+                    doc = json.loads(item) if isinstance(item, str) else item
+                    ut = doc.get("product", {}).get("attributes", {}).get("usagetype")
+                    price = _on_demand_price(doc.get("terms", {}))
+                    if ut and price:
+                        found[ut] = min(found.get(ut, price), price)
+                token = resp.get("NextToken")
+                if not token:
+                    break
+            if failed:
+                break
+        for name, keys in lookups.items():
+            for key in keys:
+                cache[key] = found.get(name)
+    if cache_path:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(cache, sort_keys=True))
+    log.info("Price List: %d requests, %d usage types priced", calls, sum(v is not None for v in cache.values()))
+    return {tuple(k.split("|", 1)): v for k, v in cache.items()}
+
+
+def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None) -> pd.DataFrame:
+    """Usage quantities from Cost Explorer, valued at public on-demand prices.
+
+    Covers on-demand, Savings Plan and Reserved Instance covered usage alike, so discounts and
+    commitments neither distort the coefficients nor leak through them. Usage with no public
+    price keeps its billed cost and is reported; a model is exportable when at least 95% of
+    its spend is at list price.
+    """
+    from botocore.exceptions import ClientError
+
+    ce = session.client("ce", region_name="us-east-1", config=_boto_config())
+    s, e = _month_bounds(start, end)
+    tp = {"Start": f"{s:%Y-%m-%d}", "End": f"{e:%Y-%m-%d}"}
+    record_types = [v for v in _ce_dimension_values(ce, "RECORD_TYPE", tp) if _norm_label(v) in CE_RECORD_TYPES]
+    if not record_types:
+        raise SystemExit("Cost Explorer shows no usage record type for this period.")
+    log.info("Usage record types: %s", ", ".join(record_types))
+    base = _and(_dim("RECORD_TYPE", record_types), _dim("BILLING_ENTITY", ["AWS"]))  # AWS, not Marketplace
+    try:
+        codes = _ce_dimension_values(ce, "SERVICE_CODE", tp, base)
+    except ClientError as err:
+        if err.response["Error"]["Code"] != "ValidationException":
+            raise
+        log.warning("BILLING_ENTITY filter refused; check the largest Other services for Marketplace products")
+        base = _dim("RECORD_TYPE", record_types)
+        codes = _ce_dimension_values(ce, "SERVICE_CODE", tp, base)
+    codes = sorted(c for c in codes if not SUPPORT_CODE_RE.match(c))
+
+    # Usage types are Region-specific (EUW3-BoxUsage...); learn which Region each belongs to
+    regions = _ce_dimension_values(ce, "REGION", tp, base)
+    seen = {}
+    for r in regions:
+        for ut in _ce_dimension_values(ce, "USAGE_TYPE", tp, _and(base, _dim("REGION", [r]))):
+            seen.setdefault(ut, set()).add(r)
+    ambiguous = {ut for ut, rs in seen.items() if len(rs) > 1}
+    log.info("Cost Explorer: %d services, %d Regions, %d usage types (%d in several Regions)",
+             len(codes), len(regions), len(seen), len(ambiguous))
+
+    metrics = ["UsageQuantity", "UnblendedCost"]
+    rows = []
+    for i, code in enumerate(codes, 1):
+        flt = _and(base, _dim("SERVICE_CODE", [code]))
+        multi = set()
+        for month, (account, ut), m in _ce_groups(ce, tp, flt, ["LINKED_ACCOUNT", "USAGE_TYPE"], metrics):
+            if ut in ambiguous:
+                multi.add(ut)
+                continue
+            region = next(iter(seen.get(ut, {"global"})))
+            rows.append((month, account, region, code, ut, m["UsageQuantity"], m["UnblendedCost"]))
+        for r in sorted(set().union(*(seen[u] for u in multi))) if multi else []:
+            uts = sorted(u for u in multi if r in seen[u])
+            flt_r = _and(base, _dim("SERVICE_CODE", [code]), _dim("REGION", [r]), _dim("USAGE_TYPE", uts))
+            for month, (account, ut), m in _ce_groups(ce, tp, flt_r, ["LINKED_ACCOUNT", "USAGE_TYPE"], metrics):
+                rows.append((month, account, r, code, ut, m["UsageQuantity"], m["UnblendedCost"]))
+        if i % 10 == 0 or i == len(codes):
+            log.info("Cost Explorer: %d/%d services done", i, len(codes))
+
+    df = pd.DataFrame(rows, columns=["month", "account_id", "region", "service", "usage_type", "quantity", "billed_usd"])
+    wanted = df.groupby("service")["usage_type"].agg(lambda u: set(u)).to_dict()
+    prices = public_prices(session, wanted, cache_path)
+    df["unit_price"] = [prices.get((c, u)) for c, u in zip(df["service"], df["usage_type"])]
+    priced = df["unit_price"].notna() & (df["quantity"] > 0)
+    df["spend_usd"] = np.where(priced, df["quantity"] * df["unit_price"].fillna(0), df["billed_usd"])
+    df["price_basis"] = np.where(priced, "list", "billed")
+    df["billed_without_list_usd"] = np.where(priced, 0.0, df["billed_usd"])
+
+    total = df["spend_usd"].clip(lower=0).sum()
+    share = df.loc[priced, "spend_usd"].sum() / total if total > 0 else 0.0
+    log.info("Spend at public list price: %.1f%%", 100 * share)
+    if share < LIST_SHARE_MIN:
+        log.warning("Under %.0f%% of spend has a public price; the model will not be exportable", 100 * LIST_SHARE_MIN)
+    gaps = df[~priced].groupby(["service", "usage_type"])["billed_usd"].sum().nlargest(10)
+    if len(gaps):
+        log.info("Largest usage without a public price: %s",
+                 ", ".join(f"{s}/{u} ${v:,.0f}" for (s, u), v in gaps.items()))
+    df["region"] = df["region"].map(norm_region)
+    df["account_id"] = df["account_id"].astype(str).str.zfill(12)
+    out = df.groupby(["month", "account_id", "region", "service", "price_basis"], as_index=False)[
+        ["spend_usd", "billed_without_list_usd"]].sum()
+    out["bucket"] = out["service"].map(bucket_of)
+    top = out[out["bucket"] == "Other"].groupby("service")["spend_usd"].sum().nlargest(15)
+    log.info("Largest Other services: %s", ", ".join(top.index))
+    return out[["month", "account_id", "region", "service", "bucket", "spend_usd", "price_basis", "billed_without_list_usd"]]
 
 
 # ---------------------------------------------------------------------------
@@ -372,11 +588,6 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         if col not in carbon:
             carbon[col] = 0.0
 
-    bases = set(spend["price_basis"].dropna().astype(str)) if "price_basis" in spend else set()
-    price_basis = "list" if bases == {"list"} else ("unknown" if not bases else "+".join(sorted(bases)))
-    if price_basis != "list":
-        log.warning("Spend is not at public list price (%s); the model cannot be exported", price_basis)
-
     versions = sorted(carbon["model_version"].fillna("").astype(str).unique(), key=_version_key)
     version = cfg.model_version or versions[-1]
     if len(versions) > 1:
@@ -391,6 +602,13 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     carbon = carbon[carbon["month"].isin(months)]
     spend = spend[spend["month"].isin(months) & (spend["spend_usd"] > 0)].copy()
     spend["bucket"] = spend["service"].map(bucket_of)
+    if "price_basis" in spend:
+        list_share = float(spend.loc[spend["price_basis"] == "list", "spend_usd"].sum() / max(spend["spend_usd"].sum(), 1e-12))
+    else:
+        list_share = 0.0
+    price_basis = "list" if list_share >= LIST_SHARE_MIN else ("unknown" if "price_basis" not in spend else "partial-list")
+    if price_basis != "list":
+        log.warning("Only %.1f%% of spend is at public list price; the model cannot be exported", 100 * list_share)
     spend.loc[spend["bucket"] == "CloudFront", "region"] = "global"  # AWS reports CloudFront under Global
 
     # Services below the coverage threshold share one LONG_TAIL coefficient, unless a prior covers them
@@ -413,7 +631,7 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     wide = spend.pivot_table(index=KEYS, columns="feature", values="spend_usd", aggfunc="sum", fill_value=0.0)
     wide = wide.reindex(columns=features, fill_value=0.0)
     row_spend = wide.sum(axis=1)
-    info = {"rows_with_spend": int(len(wide))}
+    info = {"rows_with_spend": int(len(wide)), "list_price_share": round(list_share, 4)}
     keep_rows = (row_spend >= cfg.min_spend).to_numpy()
     info["rows_below_min_spend"] = int((~keep_rows).sum())
     wide = wide[keep_rows]
@@ -986,7 +1204,7 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
 def export_contribution(model: dict, contributor: str) -> dict:
     """Coefficients on the log scale with standard errors. No spend, no account ids."""
     if model.get("price_basis") != "list":
-        raise SystemExit("Only models fitted on public list prices (FOCUS ListCost) can be exported.")
+        raise SystemExit(f"Only models with at least {100 * LIST_SHARE_MIN:.0f}% of spend at public list price can be exported.")
     if not CONTRIBUTOR_RE.match(contributor):
         raise SystemExit("Contributor id: 3-40 characters, lower-case letters, digits and hyphens.")
     groups = model.get("groups_own") or model["groups"]  # never export prior-informed values
@@ -1446,8 +1664,12 @@ def main(argv=None):
     pp = sub.add_parser("pull", help="download carbon and list-price spend")
     pp.add_argument("--start", required=True, help="first month, YYYY-MM")
     pp.add_argument("--end", required=True, help="last month, YYYY-MM (inclusive)")
-    pp.add_argument("--focus-table", required=True, help="FOCUS table, e.g. catalog.schema.table")
-    pp.add_argument("--engine", choices=["databricks", "athena"], default="databricks")
+    pp.add_argument("--source", choices=["ce", "focus"], default="ce",
+                    help="ce: Cost Explorer usage priced with the public Price List (default); focus: a FOCUS table")
+    pp.add_argument("--price-cache", type=Path, default=Path.home() / ".cache" / "aws-carbon-intensity-pool" / "prices.json",
+                    help="where public prices are cached between runs")
+    pp.add_argument("--focus-table", help="FOCUS table, e.g. catalog.schema.table (with --source focus)")
+    pp.add_argument("--engine", choices=["databricks", "athena"], default="databricks", help="with --source focus")
     pp.add_argument("--athena-database")
     pp.add_argument("--athena-workgroup")
     pp.add_argument("--athena-output", help="s3:// location for Athena results, if the workgroup has none")
@@ -1511,11 +1733,17 @@ def main(argv=None):
 
     if args.cmd == "pull":
         args.out.mkdir(parents=True, exist_ok=True)
-        session = _session(args.profile) if (not args.skip_carbon or args.engine == "athena") else None
+        needs_aws = not args.skip_carbon or args.source == "ce" or args.engine == "athena"
+        session = _session(args.profile) if needs_aws else None
         if not args.skip_carbon:
             pull_carbon(session, args.start, args.end).to_csv(args.out / "carbon.csv", index=False)
-        athena = {"database": args.athena_database, "workgroup": args.athena_workgroup, "output": args.athena_output}
-        spend = pull_spend_focus(args.focus_table, args.start, args.end, args.engine, args.focus_where, session, athena)
+        if args.source == "ce":
+            spend = pull_spend_ce(session, args.start, args.end, args.price_cache)
+        else:
+            if not args.focus_table:
+                raise SystemExit("--focus-table is required with --source focus")
+            athena = {"database": args.athena_database, "workgroup": args.athena_workgroup, "output": args.athena_output}
+            spend = pull_spend_focus(args.focus_table, args.start, args.end, args.engine, args.focus_where, session, athena)
         spend.to_csv(args.out / "spend.csv", index=False)
         log.info("Wrote %s", args.out)
 

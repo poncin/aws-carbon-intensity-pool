@@ -1,4 +1,4 @@
 -r requirements.txt
-boto3>=1.40
-# Only to query Databricks from outside a notebook or job:
+boto3>=1.40  # use the latest: the AWS Sustainability API dates from 2026
+# Only for --source focus with Databricks, from outside a notebook or job:
 databricks-sql-connector>=3.0

@@ -19,7 +19,7 @@ emissions = alpha[Region] × Σ beta[service] × list-price spend[service]
 - Fitting uses alternating non-negative least squares over all accounts, a light ridge penalty and a bootstrap over accounts for uncertainty. EC2 and S3, reported directly, anchor the Region multipliers.
 - **Pooling.** Each company exports its coefficients on the log scale with standard errors. `combine` fits a random-effects model that aligns each company's scale and overall level, and estimates how much services differ between companies. Each company then refits with the pooled values as a prior, leaving its own contribution out.
 
-**Public list prices only.** Spend comes from a FOCUS export (`ListCost`), so discounts, Reserved Instances, Savings Plans and private pricing neither distort the coefficients nor leak through them.
+**Public list prices only.** By default, Cost Explorer usage quantities are valued at public on-demand prices from the AWS Price List API, with APIs only and no tables. A FOCUS export's `ListCost` works too. Either way, discounts, Reserved Instances, Savings Plans and private pricing neither distort the coefficients nor leak through them.
 
 ## Results on synthetic data
 
@@ -52,18 +52,21 @@ python aws_carbon_model.py predict --model demo/model-04-pooled/model.json --pro
 
 ## With your own data
 
-You need the AWS Organizations management (payer) account, read access to the AWS Sustainability API, and a [FOCUS 1.2 export](https://docs.aws.amazon.com/cur/latest/userguide/table-dictionary-focus-1-2-aws.html) from AWS Data Exports, queryable in Databricks or Athena.
+You need the AWS Organizations management (payer) account. Its credentials need `ce:GetCostAndUsage`, `ce:GetDimensionValues`, `pricing:GetProducts` and `sustainability:GetEstimatedCarbonEmissions`. Nothing else is set up: no export, no table.
 
 ```bash
-pip install -r requirements-pull.txt
-python aws_carbon_model.py pull --start 2025-11 --end 2026-10 --profile payer \
-    --focus-table my_catalog.finops.focus_aws                     # Databricks
-#   --engine athena --athena-database finops --focus-table focus_aws   # or Athena
+pip install -r requirements.txt
+pip install --upgrade boto3        # the Sustainability API needs a 2026 boto3
+python aws_carbon_model.py pull --start 2025-11 --end 2026-10
 python aws_carbon_model.py fit --data data --out model
 python aws_carbon_model.py predict --model model/model.json --project examples/project.csv
 ```
 
-Check the column names at the top of `aws_carbon_model.py` (`FOCUS_COLUMNS`) against your table first. `pull` reports the share of usage without a list price and lists the largest "Other" services, so you can spot AWS Marketplace products and exclude them with `--focus-where`.
+`pull` values each account's monthly usage, per Region, service and usage type, at the public on-demand price; Spot usage is valued at the matching on-demand price. Where a usage type sells under several products (operating systems, database engines), it takes the lowest price, because licenses carry no carbon.
+
+The log reports the share of spend at list price; at least 95% is needed to export. It also lists the largest usage without a public price, and the largest "Other" services, so you can spot AWS Marketplace products. Prices are cached in `~/.cache/aws-carbon-intensity-pool/`.
+
+To use a FOCUS export instead (Databricks or Athena), add `--source focus --focus-table <table>`, after checking `FOCUS_COLUMNS` at the top of the script against your table.
 
 `fit` prints its acceptance checks:
 - the holdout error against a flat per-Region ratio;
@@ -78,7 +81,7 @@ See [PROTOCOL.md](PROTOCOL.md). In short: fit on 12 months of list-price data, `
 
 | Command | What it does |
 | --- | --- |
-| `pull` | Carbon from the AWS Sustainability API and list-price spend from FOCUS, into `carbon.csv` and `spend.csv` |
+| `pull` | Carbon from the AWS Sustainability API, and spend at public list price from Cost Explorer and the Price List API (or FOCUS), into `carbon.csv` and `spend.csv` |
 | `fit` | Fits both scope groups, cross-validates on held-out accounts, bootstraps intervals; `--prior` uses the pool |
 | `predict` | Monthly kgCO2e for a project CSV (`region, service, monthly_spend_usd`, services as AWS product codes) |
 | `export` | Writes the shareable contribution file: coefficients and standard errors only |

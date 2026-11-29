@@ -5,22 +5,24 @@ This protocol keeps contributions comparable and keeps spend private. Pull reque
 ## Principles
 
 1. **Coefficients only.** A contribution holds emission coefficients and their standard errors. It holds no spend, no account ids and no emissions totals. Account counts appear only as bands (`<10`, `10-49`, `50-199`, `200-999`, `1000+`).
-2. **Public list prices only.** Spend must be FOCUS `ListCost`. Net, amortized or discounted costs are refused: they would distort the coefficients and reveal commercial terms.
+2. **Public list prices only.** Spend must be valued at public prices: Cost Explorer usage priced with the AWS Price List API (the default), or FOCUS `ListCost`. At least 95% of spend must have a public price. Net, amortized or discounted costs are refused: they would distort the coefficients and reveal commercial terms.
 3. **One AWS carbon model version per pool.** AWS restates history when it changes its methodology, so coefficients from different versions are never mixed.
 4. **Own data only.** A contribution is fitted on the contributor's own data, never with the pooled prior. `export` enforces this.
 
 ## What you need
 
-- The AWS Organizations management (payer) account, with read access to the AWS Sustainability API.
-- A FOCUS 1.2 export from AWS Data Exports (table `FOCUS_1_2_AWS`, which carries `x_ServiceCode`), queryable in Databricks or Athena.
+- The AWS Organizations management (payer) account, with `ce:GetCostAndUsage`, `ce:GetDimensionValues`, `pricing:GetProducts` and `sustainability:GetEstimatedCarbonEmissions`. No export or table is needed.
+- Optionally, instead of Cost Explorer: a FOCUS 1.2 export from AWS Data Exports, queryable in Databricks or Athena.
 - 12 months of history. The minimum is 6, and all months must fall under the same carbon model version.
 - Sign-off from your organization to publish the file under CC BY 4.0. The file reveals which services and Regions you use, but no amounts.
 
 ## Steps
 
 1. **Pull** carbon and spend for the window:
-   `python aws_carbon_model.py pull --start YYYY-MM --end YYYY-MM --focus-table ...`
-   Check the log: usage without a list price should stay under 1% of billed cost, and no AWS Marketplace product should appear among the largest "Other" services. Exclude any with `--focus-where`.
+   `python aws_carbon_model.py pull --start YYYY-MM --end YYYY-MM`
+   Check the log:
+   - At least 95% of spend should be at list price; see the largest usage without a public price.
+   - No AWS Marketplace product should appear among the largest "Other" services.
 2. **Fit** with default settings, keeping at least 50 bootstrap draws:
    `python aws_carbon_model.py fit --data data --out model`
    Read the acceptance checks. A failing EC2 or S3 calibration usually means the spend data has a problem, so fix it before contributing.
