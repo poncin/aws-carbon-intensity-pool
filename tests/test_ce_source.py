@@ -105,6 +105,15 @@ def test_usage_is_valued_at_public_prices(tmp_path):
     pr.add_response("get_products", price_list(product("EUW3-InstanceUsage:db.r5.large", (0, 0.28)),  # MySQL
                                                product("EUW3-InstanceUsage:db.r5.large", (0, 0.53)))) # Oracle
     pr.add_response("get_products", price_list(product("EUW3-DataTransfer-Regional-Bytes", (0, 0.01))))
+
+    # Models run by Bedrock but sold through AWS Marketplace: pulled by account and Region, at billed cost
+    ce.add_response("get_dimension_values", dims(["Claude Opus 5 (Amazon Bedrock Edition)", "Some SaaS Product"]))
+    ce.add_response("get_cost_and_usage", groups([("eu-west-3", 0, 900)]),
+                    {"TimePeriod": TP, "Granularity": "MONTHLY", "Metrics": m.CE_METRICS,
+                     "Filter": m._and(m._dim("RECORD_TYPE", ["Usage", "DiscountedUsage", "SavingsPlanCoveredUsage"]),
+                                      m._dim("BILLING_ENTITY", ["AWS Marketplace"]),
+                                      m._dim("SERVICE", ["Claude Opus 5 (Amazon Bedrock Edition)"])),
+                     "GroupBy": [{"Type": "DIMENSION", "Key": "LINKED_ACCOUNT"}, {"Type": "DIMENSION", "Key": "REGION"}]})
     ce.activate()
     pr.activate()
 
@@ -112,6 +121,10 @@ def test_usage_is_valued_at_public_prices(tmp_path):
     ce.assert_no_pending_responses()
     pr.assert_no_pending_responses()
 
+    mp = out[out["service"] == m.MARKETPLACE_FEATURE]
+    assert mp["spend_usd"].sum() == pytest.approx(900) and set(mp["region"]) == {"eu-west-3"}
+    assert set(mp["price_basis"]) == {"marketplace"} and set(mp["bucket"]) == {"Other"}
+    assert not any("SaaS" in x for x in out["service"])
     by = out.groupby(["service", "price_basis"])["spend_usd"].sum()
     assert by[("AmazonCloudFront", "list")] == pytest.approx(1000 * 0.085)  # first paid tier
     # both EC2 service names map to AmazonEC2; Spot priced as on-demand Linux; data transfer via AWSDataTransfer
@@ -150,7 +163,7 @@ def test_usage_type_in_several_regions_is_split_by_region(tmp_path):
     pr.add_response("get_products", price_list(product("EBS:VolumeUsage.gp3", (0, 0.08)), product(ut, (0, 0.01))))
     ce.activate()
     pr.activate()
-    out = m.pull_spend_ce(s, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1)
+    out = m.pull_spend_ce(s, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1, marketplace=False)
     ce.assert_no_pending_responses()
     pr.assert_no_pending_responses()
     by = out.groupby("region")["spend_usd"].sum()
@@ -220,7 +233,7 @@ def test_an_interrupted_pull_resumes_where_it_stopped(tmp_path):
     first.stubs["ce"].activate()
     first.stubs["pricing"].activate()
     with pytest.raises(ClientError):
-        m.pull_spend_ce(first, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1)
+        m.pull_spend_ce(first, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1, marketplace=False)
 
     # Second run: no discovery call is repeated; CloudFront continues from its saved page token
     second = FakeSession()
@@ -237,7 +250,7 @@ def test_an_interrupted_pull_resumes_where_it_stopped(tmp_path):
     pr.add_response("get_products", price_list(product("EUW3-EBS:VolumeUsage.gp3", (0, 0.0928))))
     ce.activate()
     pr.activate()
-    out = m.pull_spend_ce(second, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1)
+    out = m.pull_spend_ce(second, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1, marketplace=False)
     ce.assert_no_pending_responses()
     pr.assert_no_pending_responses()
     by = out.groupby("service")["spend_usd"].sum()
@@ -248,7 +261,7 @@ def test_an_interrupted_pull_resumes_where_it_stopped(tmp_path):
     third = FakeSession()
     third.stubs["ce"].activate()
     third.stubs["pricing"].activate()  # no responses queued: any request would fail the test
-    again = m.pull_spend_ce(third, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1)
+    again = m.pull_spend_ce(third, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1, marketplace=False)
     pd.testing.assert_frame_equal(again, out)
 
     # Written straight to a file, service by service, the same rows come out
@@ -257,7 +270,7 @@ def test_an_interrupted_pull_resumes_where_it_stopped(tmp_path):
     fourth.stubs["pricing"].activate()
     path = tmp_path / "spend.csv"
     path.write_text("previous version\n")
-    assert m.pull_spend_ce(fourth, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1,
+    assert m.pull_spend_ce(fourth, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1, marketplace=False,
                            spend_path=path) is None
     written = pd.read_csv(path, dtype={"account_id": str, "component": str, "month": str}).fillna({"component": ""})
     keys = ["month", "account_id", "region", "service", "component", "price_basis"]
@@ -276,7 +289,7 @@ def test_an_interrupted_pull_resumes_where_it_stopped(tmp_path):
     fifth = FakeSession()
     fifth.stubs["ce"].activate()
     fifth.stubs["pricing"].activate()
-    again = m.pull_spend_ce(fifth, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1)
+    again = m.pull_spend_ce(fifth, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1, marketplace=False)
     pd.testing.assert_frame_equal(again, out)
     assert not list((tmp_path / "ck").rglob("p*.csv")) and len(list((tmp_path / "ck").rglob("p*.csv.gz"))) == len(pages)
 
@@ -419,3 +432,42 @@ def test_gap_report_log_line_formats(tmp_path, caplog):
     caplog.set_level(logging.INFO)
     m.log.info("All %d usage types without a public price, %s billed: %s", 3, f"${124367.9:,.0f}", tmp_path)
     assert "$124,368 billed" in caplog.text
+
+
+def totals(rows):
+    """GetCostAndUsage grouped by one dimension: rows of (key, cost)."""
+    return {"ResultsByTime": [{"TimePeriod": TP, "Total": {}, "Estimated": False, "Groups": [
+        {"Keys": [key], "Metrics": {"UnblendedCost": {"Amount": str(c), "Unit": "USD"}}} for key, c in rows]}],
+        "DimensionValueAttributes": []}
+
+
+def test_check_compares_the_saved_pull_and_shows_marketplace_billing(tmp_path):
+    data = tmp_path / "data"
+    ck = data / "checkpoint"
+    ec2 = ck / "services" / m._slug("EC2 - Other") / "all"
+    ec2.mkdir(parents=True)
+    pd.DataFrame([("2026-09", ACCOUNT, "EUW3-EBS:VolumeUsage.gp3", 500, 40.0)], columns=m.UNIT_COLS).to_csv(
+        ec2 / "p00000.csv.gz", index=False)
+    (ck / "state.json").write_text(json.dumps({"params": {"start": "2026-09", "end": "2026-09"}, "discovery": {
+        "record_types": ["Usage"], "billing": True, "services": ["AWS Countdown", "EC2 - Other"]}}))
+    pd.DataFrame({"month": ["2026-09"] * 2, "account_id": [ACCOUNT] * 2, "region": ["eu-west-3"] * 2,
+                  "bucket": ["EC2", "Other"], "model_version": ["v3.0.1"] * 2,
+                  "total_lbm_kg": [2000.0, 50000.0]}).to_csv(data / "carbon.csv", index=False)
+    pd.DataFrame({"month": ["2026-09"], "account_id": [ACCOUNT], "region": ["eu-west-3"], "service": ["AmazonEC2"],
+                  "component": ["ebs"], "bucket": ["EC2"], "spend_usd": [46.4], "price_basis": ["list"],
+                  "billed_without_list_usd": [0.0]}).to_csv(data / "spend.csv.gz", index=False)
+    s = FakeSession()
+    ce = s.stubs["ce"]
+    ce.add_response("get_cost_and_usage", totals([("EC2 - Other", 52.0), ("AWS Countdown", 9.0)]))
+    ce.add_response("get_dimension_values", dims(["AWS", "AWS Marketplace"]))
+    ce.add_response("get_cost_and_usage", totals([("Claude Opus 5 (Amazon Bedrock Edition)", 3100.0)]))
+    ce.add_response("get_cost_and_usage", totals([("EC2 - Other", 52.0)]))  # account 3333, billed by AWS
+    ce.add_response("get_cost_and_usage", totals([("Claude Opus 5 (Amazon Bedrock Edition)", 3100.0)]))
+    ce.activate()
+    report = m.check_pull(s, data, ["3333"])
+    ce.assert_no_pending_responses()
+    assert "Services that differ by more than $1: EC2 - Other $-12" in report  # missing from the saved pages
+    assert "AWS Countdown left out" in report
+    assert "Claude Opus 5 (Amazon Bedrock Edition): $3,100 (pulled as BedrockMarketplace)" in report
+    assert "...3333  tCO2e EC2 2.0, S3 0.0, CloudFront 0.0, Other 50.0" in report
+    assert "billed by AWS Marketplace: Claude Opus 5 (Amazon Bedrock Edition) $3,100" in report

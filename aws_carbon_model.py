@@ -23,6 +23,7 @@ Subcommands
   pull       download carbon (AWS Sustainability API) and list-price spend into CSVs
   fit        fit, validate on held-out accounts, write model/ files (optionally --prior)
   diagnose   compare fit options quickly on your data, to see why a fit fails
+  check      compare the saved pull with Cost Explorer's totals, and inspect accounts
   predict    estimate a project's monthly emissions from forecast list-price spend
   export     write the shareable contribution file: coefficients only, no spend
   validate   check contribution files against the protocol
@@ -268,6 +269,11 @@ def pull_carbon(session, start: str, end: str) -> pd.DataFrame:
 CE_RECORD_TYPES = {"usage", "savingsplancoveredusage", "discountedusage"}  # all usage, whatever covers it
 # Support and advisory plans: people, not infrastructure, so no carbon of their own
 NO_CARBON_SERVICE_RE = re.compile(r"support|countdown", re.IGNORECASE)
+# Models sold through AWS Marketplace but run by Amazon Bedrock ("Claude ... (Amazon Bedrock Edition)"): billed
+# by the AWS Marketplace entity, so outside the AWS-billed pull, yet their carbon is in the account's Other bucket
+MARKETPLACE_RE = re.compile(r"Bedrock", re.IGNORECASE)
+MARKETPLACE_FEATURE = "BedrockMarketplace"
+LIST_BASES = ("list", "marketplace")  # marketplace: billed at the model's published per-token price
 PRICE_VALUE_MAX = 1000  # characters per Price List filter value; the API allows 1,024
 PRICE_CACHE_VERSION = 2
 
@@ -594,10 +600,10 @@ def _slug(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_")[:60] + "-" + hashlib.sha1(name.encode()).hexdigest()[:8]
 
 
-def _ce_page(ce, tp: dict, flt, token=None):
-    """One page of GetCostAndUsage grouped by account and usage type."""
+def _ce_page(ce, tp: dict, flt, token=None, second: str = "USAGE_TYPE"):
+    """One page of GetCostAndUsage grouped by account and usage type (or `second`, saved in the same column)."""
     kw = {"TimePeriod": tp, "Granularity": "MONTHLY", "Metrics": CE_METRICS, "Filter": flt,
-          "GroupBy": [{"Type": "DIMENSION", "Key": "LINKED_ACCOUNT"}, {"Type": "DIMENSION", "Key": "USAGE_TYPE"}]}
+          "GroupBy": [{"Type": "DIMENSION", "Key": "LINKED_ACCOUNT"}, {"Type": "DIMENSION", "Key": second}]}
     if token:
         kw["NextPageToken"] = token
     resp = ce.get_cost_and_usage(**kw)
@@ -607,7 +613,7 @@ def _ce_page(ce, tp: dict, flt, token=None):
     return rows, resp.get("NextPageToken")
 
 
-def _pull_unit(ce, tp, flt, ck: Checkpoint, key: str, folder: Path):
+def _pull_unit(ce, tp, flt, ck: Checkpoint, key: str, folder: Path, second: str = "USAGE_TYPE"):
     """All pages of one query into folder/p00000.csv, p00001.csv..., resuming from the saved page token."""
     from botocore.exceptions import ClientError
 
@@ -620,7 +626,7 @@ def _pull_unit(ce, tp, flt, ck: Checkpoint, key: str, folder: Path):
     pages, token, restarted = st["pages"], st["token"], False
     while True:
         try:
-            rows, nxt = _ce_page(ce, tp, flt, token)
+            rows, nxt = _ce_page(ce, tp, flt, token, second)
         except ClientError as err:
             if token and not restarted and err.response["Error"]["Code"] == "ValidationException":
                 log.warning("The saved page token for %s is no longer valid; restarting that query", key)
@@ -727,7 +733,8 @@ def _run_all(func, items, workers: int, label: str):
 
 def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
                   checkpoint_dir: Path | None = None, workers: int = 4, fresh: bool = False,
-                  unpriced_path: Path | None = None, spend_path: Path | None = None) -> pd.DataFrame | None:
+                  unpriced_path: Path | None = None, spend_path: Path | None = None,
+                  marketplace: bool = True) -> pd.DataFrame | None:
     """Usage quantities from Cost Explorer, valued at public on-demand prices.
 
     Covers on-demand, Savings Plan and Reserved Instance covered usage alike, so discounts and
@@ -823,6 +830,26 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
 
     _run_all(pull_service, services, workers, "Cost Explorer services")
 
+    market = []
+    if marketplace and disc["billing"]:
+        market = ck.get("discovery_marketplace")
+        if market is None:
+            try:
+                found = _ce_dimension_values(ce, "SERVICE", tp, _and(_dim("RECORD_TYPE", disc["record_types"]),
+                                                                     _dim("BILLING_ENTITY", ["AWS Marketplace"])))
+            except ClientError as err:
+                if err.response["Error"]["Code"] != "ValidationException":
+                    raise
+                found = []
+            market = sorted(x for x in found if MARKETPLACE_RE.search(x))
+            ck.put("discovery_marketplace", market)
+        mp_base = _and(_dim("RECORD_TYPE", disc["record_types"]), _dim("BILLING_ENTITY", ["AWS Marketplace"]))
+        for name in market:  # by account and Region: billed at the published price, no usage type needed
+            _pull_unit(ce, tp, _and(mp_base, _dim("SERVICE", [name])), ck, f"mp:{name}",
+                       ck.dir / "marketplace" / _slug(name) / "all", second="REGION")
+        if market:
+            log.info("AWS Marketplace models run by Bedrock: %s", ", ".join(market))
+
     # The usage-type table can outgrow CloudShell's memory, so it is never held whole: one service at a time,
     # text as categories, first to list the usage types to price, then to value them and sum the usage types
     # away. With spend_path, each service's rows go straight to that file.
@@ -892,6 +919,29 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             agg[out_cols].to_csv(tmp_path, mode="a", header=False, index=False, compression=gz)
         else:
             outs.append(agg[out_cols])
+    market_usd = 0.0
+    for name in market:
+        part = _read_unit(ck.dir / "marketplace" / _slug(name) / "all")
+        if part.empty:
+            continue
+        rc = part["usage_type"].cat  # the Region, for these queries
+        agg = pd.DataFrame({"month": part["month"], "account_id": part["account_id"],
+                            "region": _take([norm_region(r) for r in rc.categories], rc.codes.to_numpy()),
+                            "spend_usd": part["billed_usd"].to_numpy(float)})
+        agg = agg.groupby(["month", "account_id", "region"], as_index=False, observed=True)["spend_usd"].sum()
+        agg["account_id"] = agg["account_id"].astype(str).str.zfill(12)
+        agg["service"], agg["component"], agg["bucket"] = MARKETPLACE_FEATURE, "", "Other"
+        agg["price_basis"], agg["billed_without_list_usd"] = "marketplace", 0.0
+        usd = float(agg["spend_usd"].clip(lower=0).sum())
+        market_usd, total, listed, billed_total = market_usd + usd, total + usd, listed + usd, billed_total + usd
+        other_spend[MARKETPLACE_FEATURE] = other_spend.get(MARKETPLACE_FEATURE, 0.0) + float(agg["spend_usd"].sum())
+        if tmp_path:
+            agg[out_cols].to_csv(tmp_path, mode="a", header=False, index=False, compression=gz)
+        else:
+            outs.append(agg[out_cols])
+    if market:
+        log.info("AWS Marketplace models on Bedrock: $%s at their billed per-token price, as %s",
+                 f"{market_usd:,.0f}", MARKETPLACE_FEATURE)
     share = listed / total if total > 0 else 0.0
     log.info("Spend at public list price: %.1f%%", 100 * share)
     if share < LIST_SHARE_MIN:
@@ -920,6 +970,107 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
     out = pd.concat(outs, ignore_index=True) if outs else pd.DataFrame(columns=out_cols)
     out = out.astype({c: str for c in keys}).groupby(keys, as_index=False)[["spend_usd", "billed_without_list_usd"]].sum()
     return out[out_cols]
+
+
+# ---------------------------------------------------------------------------
+# Check: the saved pull against Cost Explorer's own totals
+# ---------------------------------------------------------------------------
+
+def _ce_totals(ce, tp: dict, flt, key: str) -> pd.DataFrame:
+    """Monthly UnblendedCost grouped by one dimension."""
+    rows, token = [], None
+    while True:
+        kw = {"TimePeriod": tp, "Granularity": "MONTHLY", "Metrics": ["UnblendedCost"],
+              "GroupBy": [{"Type": "DIMENSION", "Key": key}]}
+        if flt:
+            kw["Filter"] = flt
+        if token:
+            kw["NextPageToken"] = token
+        resp = ce.get_cost_and_usage(**kw)
+        rows += [(str(t["TimePeriod"]["Start"])[:7], g["Keys"][0], float(g["Metrics"]["UnblendedCost"]["Amount"]))
+                 for t in resp.get("ResultsByTime", []) for g in t.get("Groups", [])]
+        token = resp.get("NextPageToken")
+        if not token:
+            return pd.DataFrame(rows, columns=["month", key.lower(), "usd"])
+
+
+def check_pull(session, data_dir: Path, accounts=()) -> str:
+    """Compare the saved Cost Explorer pages with Cost Explorer's totals, list usage billed by other entities
+    (AWS Marketplace) and, for chosen accounts, their carbon next to everything they are billed for."""
+    ck_dir = data_dir / "checkpoint"
+    state = json.loads((ck_dir / "state.json").read_text())
+    disc = state["discovery"]
+    s, e = _month_bounds(state["params"]["start"], state["params"]["end"])
+    tp = {"Start": f"{s:%Y-%m-%d}", "End": f"{e:%Y-%m-%d}"}
+    ce = session.client("ce", region_name="us-east-1", config=_boto_config())
+    rt = _dim("RECORD_TYPE", disc["record_types"])
+    lines = []
+    say = lines.append
+    k = lambda v: f"${v:,.0f}"
+
+    # 1. Usage billed by AWS: Cost Explorer's totals against the saved pages
+    aws = _ce_totals(ce, tp, _and(rt, _dim("BILLING_ENTITY", ["AWS"]) if disc["billing"] else None), "SERVICE")
+    left_out = sorted({x for x in aws["service"] if NO_CARBON_SERVICE_RE.search(x)})
+    aws = aws[~aws["service"].isin(left_out)]
+    saved = []
+    for name in disc["services"]:
+        if NO_CARBON_SERVICE_RE.search(name):
+            continue
+        folder = ck_dir / "services" / _slug(name)
+        for sub in [folder / "all", *sorted(folder.glob("region-*"))]:
+            part = _read_unit(sub)
+            if len(part):
+                saved.append(part.groupby("month", observed=True)["billed_usd"].sum().rename("usd").reset_index()
+                             .assign(service=name, month=lambda d: d["month"].astype(str)))
+    saved = pd.concat(saved, ignore_index=True) if saved else pd.DataFrame(columns=["month", "usd", "service"])
+    by_month = pd.DataFrame({"cost_explorer": aws.groupby("month")["usd"].sum(),
+                             "saved": saved.groupby("month")["usd"].sum()}).fillna(0.0)
+    say(f"1. Usage billed by AWS, Cost Explorer against the saved pull ({', '.join(left_out) or 'nothing'} left out)")
+    say(f"   {'month':<9}{'Cost Explorer':>16}{'saved':>16}{'difference':>13}")
+    for mth, r in by_month.iterrows():
+        say(f"   {mth:<9}{k(r['cost_explorer']):>16}{k(r['saved']):>16}{k(r['saved'] - r['cost_explorer']):>13}")
+    say(f"   {'total':<9}{k(by_month['cost_explorer'].sum()):>16}{k(by_month['saved'].sum()):>16}"
+        f"{k(by_month['saved'].sum() - by_month['cost_explorer'].sum()):>13}")
+    diff = (saved.groupby("service")["usd"].sum().reindex(sorted(set(aws["service"]) | set(saved["service"]))).fillna(0)
+            - aws.groupby("service")["usd"].sum().reindex(sorted(set(aws["service"]) | set(saved["service"]))).fillna(0))
+    off = diff[diff.abs() > 1.0].sort_values(key=abs, ascending=False)
+    say("   Services that differ by more than $1: " + (", ".join(f"{n} {k(v)}" for n, v in off.head(10).items()) or "none"))
+
+    # 2. Usage billed by other entities, such as AWS Marketplace
+    entities = [x for x in _ce_dimension_values(ce, "BILLING_ENTITY", tp, rt) if x != "AWS"]
+    say("\n2. Usage billed by other entities (outside the AWS-billed pull)")
+    if not entities:
+        say("   none")
+    for ent in entities:
+        other = _ce_totals(ce, tp, _and(rt, _dim("BILLING_ENTITY", [ent])), "SERVICE")
+        monthly = other.groupby("month")["usd"].sum()
+        say(f"   {ent}: {k(monthly.sum())} in total; by month " + ", ".join(f"{m_[2:]} {k(v)}" for m_, v in monthly.items()))
+        for name, v in other.groupby("service")["usd"].sum().nlargest(12).items():
+            tag = " (pulled as " + MARKETPLACE_FEATURE + ")" if ent == "AWS Marketplace" and MARKETPLACE_RE.search(name) else ""
+            say(f"     {name}: {k(v)}{tag}")
+
+    # 3. Chosen accounts: carbon by bucket next to what they are billed for
+    if accounts:
+        carbon = pd.read_csv(data_file(data_dir, "carbon.csv"), dtype={"account_id": str})
+        spend = read_csv_categories(data_file(data_dir, "spend.csv"), SPEND_TEXT)
+        ids = sorted(set(carbon["account_id"].str.zfill(12)))
+        say("\n3. Accounts: carbon by bucket, spend in the pull by bucket, and billing by entity")
+        for want in accounts:
+            match = [i for i in ids if i.endswith(str(want))]
+            if len(match) != 1:
+                say(f"   {want}: {'no' if not match else len(match)} matching account ids")
+                continue
+            acct = match[0]
+            c = carbon[carbon["account_id"].str.zfill(12) == acct].groupby("bucket")["total_lbm_kg"].sum() / 1000
+            sp = spend[(spend["account_id"].astype(str) == acct).to_numpy()].groupby("bucket", observed=True)["spend_usd"].sum()
+            say(f"   ...{acct[-4:]}  tCO2e " + ", ".join(f"{b} {c.get(b, 0):.1f}" for b in BUCKETS)
+                + "  |  pulled $ " + ", ".join(f"{b} {k(sp.get(b, 0))}" for b in BUCKETS))
+            for ent in ["AWS"] + entities:
+                rows = _ce_totals(ce, tp, _and(rt, _dim("BILLING_ENTITY", [ent]), _dim("LINKED_ACCOUNT", [acct])), "SERVICE")
+                top = rows.groupby("service")["usd"].sum().nlargest(6)
+                if len(top):
+                    say(f"     billed by {ent}: " + ", ".join(f"{n} {k(v)}" for n, v in top.items()))
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1164,7 +1315,7 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     spend["spend_usd"] = spend["spend_usd"].astype(float)
     usd = spend["spend_usd"].to_numpy()
     if "price_basis" in spend:
-        list_share = float(usd[(spend["price_basis"] == "list").to_numpy()].sum() / max(usd.sum(), 1e-12))
+        list_share = float(usd[spend["price_basis"].isin(LIST_BASES).to_numpy()].sum() / max(usd.sum(), 1e-12))
     else:
         list_share = 0.0
     price_basis = "list" if list_share >= LIST_SHARE_MIN else ("unknown" if "price_basis" not in spend else "partial-list")
@@ -1192,7 +1343,7 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     stats.index = stats.index.astype(str)
     stats["share"] = stats["spend"] / max(stats["spend"].sum(), 1e-12)
     keep = set(stats.index[(stats["share"] >= cfg.coverage) & (stats["n_accounts"] >= cfg.min_accounts)])
-    keep |= set(keep_services) & set(stats.index)
+    keep |= (set(keep_services) | {MARKETPLACE_FEATURE}) & set(stats.index)  # GPU models: never in the long tail
     del other
 
     # EC2 and S3 usage components; a small one joins its service's "other" component
@@ -2535,6 +2686,8 @@ def main(argv=None):
     pp.add_argument("--out", default="data", type=Path)
     pp.add_argument("--profile", help="AWS profile of the management (payer) account")
     pp.add_argument("--skip-carbon", action="store_true", help="refresh spend only")
+    pp.add_argument("--no-marketplace", dest="marketplace", action="store_false",
+                    help="leave out models run by Bedrock but billed through AWS Marketplace")
 
     def fit_settings_args(sp):
         d = Settings()
@@ -2568,6 +2721,11 @@ def main(argv=None):
 
     pd_ = sub.add_parser("diagnose", help="compare fit options quickly on your data (no files written)")
     fit_settings_args(pd_)
+
+    pk = sub.add_parser("check", help="compare the saved pull with Cost Explorer's totals; inspect accounts")
+    pk.add_argument("--data", default="data", type=Path)
+    pk.add_argument("--accounts", nargs="*", default=[], help="account ids, or their last digits, to inspect")
+    pk.add_argument("--profile", help="AWS profile of the management (payer) account")
 
     pr = sub.add_parser("predict", help="estimate a project's monthly emissions")
     pr.add_argument("--model", default="model/model.json", type=Path)
@@ -2608,7 +2766,8 @@ def main(argv=None):
             write_data_file(pull_carbon(session, args.start, args.end), args.out, "carbon.csv")
         if args.source == "ce":
             pull_spend_ce(session, args.start, args.end, args.price_cache, args.out / "checkpoint", args.workers,
-                          args.fresh, args.out / "unpriced.csv", spend_path=args.out / "spend.csv.gz")
+                          args.fresh, args.out / "unpriced.csv", spend_path=args.out / "spend.csv.gz",
+                          marketplace=args.marketplace)
         else:
             if not args.focus_table:
                 raise SystemExit("--focus-table is required with --source focus")
@@ -2631,6 +2790,9 @@ def main(argv=None):
 
     elif args.cmd == "diagnose":
         print(diagnose(*load_csvs(args.data), _fit_settings(args)))
+
+    elif args.cmd == "check":
+        print(check_pull(_session(args.profile), args.data, args.accounts))
 
     elif args.cmd == "predict":
         model = json.loads(args.model.read_text())
