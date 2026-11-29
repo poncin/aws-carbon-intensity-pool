@@ -117,12 +117,22 @@ SERVICE_COMPONENTS = {
         ("transfer", r"DataTransfer|Bytes$"),
         ("accelerated", r":(p|gr?|inf|trn|dl|f|vt)\d"),
         ("highmem", r":(u-|u\d|x\d)"),
+        # instances by family: the price per normalized instance-hour differs between them
+        ("compute-graviton", r":[a-z]+\d+g[a-z]*\."),
+        ("compute-burst", r":t\d"),
+        ("compute-c", r":c\d"),
+        ("compute-r", r":(r|z)\d"),
+        ("compute-storage", r":(i|d|h|im|is)\d"),
         ("compute", r"BoxUsage|SpotUsage|HostUsage|DedicatedUsage|DedicatedRes|Unused|HeavyUsage|CPUCredits|EBSOptimized"),
         ("other", r""),
     ],
     "AmazonS3": [
-        ("archive", r"TimedStorage.*(Glacier|GDA|INT-AA|INT-DAA)"),
-        ("infrequent", r"TimedStorage.*(SIA|ZIA|INT-IA|INT-AIA|GIR)"),
+        # storage classes by price tier: carbon follows GB stored, so the carbon per dollar follows 1 / price
+        ("deep-archive", r"TimedStorage.*(GDA|INT-DAA)"),
+        ("archive", r"TimedStorage.*(Glacier|INT-AA)"),
+        ("instant-archive", r"TimedStorage.*(GIR|INT-AIA)"),
+        ("infrequent", r"TimedStorage.*(SIA|ZIA|INT-IA)"),
+        ("express", r"TimedStorage.*XZ"),
         ("storage", r"TimedStorage"),
         ("requests", r"Requests|Retrieval|Select-|Restore|Batch"),
         ("transfer", r"DataTransfer|Bytes$"),
@@ -1204,6 +1214,7 @@ class Settings:
     min_improvement: float = 0.20
     max_calibration_wape: float = 0.10
     prior_strength: float = 1.0
+    alpha_buckets: str = "EC2,S3"  # buckets the Region multipliers are fitted on ("all": every bucket)
     components: bool = True      # EC2 and S3 split into usage components, when spend.csv has them
     cross_bucket: bool = True    # EC2 volumes, transfer and NAT also get a coefficient in the Other bucket
 
@@ -1361,8 +1372,9 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         sp = pairs[split]
         share = sp["usd"] / sp.groupby("service")["usd"].transform("sum")
         small = split & pairs.index.isin(sp.index[((share < cfg.coverage) | (sp["n"] < cfg.min_accounts))
-                                                  & ~sp["feature"].str.endswith(":other")])
-        pairs.loc[small, "feature"] = pairs.loc[small, "service"] + ":other"
+                                                  & ~sp["feature"].str.endswith((":other", ":compute"))])
+        into = np.where(pairs["component"].str.startswith("compute-"), ":compute", ":other")
+        pairs.loc[small, "feature"] = pairs.loc[small, "service"] + into[small.to_numpy()]
         for svc, grp in pairs[split].groupby("service"):
             sh = grp.groupby("feature")["usd"].sum()
             service_mix[svc] = {f: round(float(v), 6) for f, v in (sh / sh.sum()).items()}
@@ -1510,7 +1522,7 @@ def _prior_offsets(alpha, beta, prior):
 
 
 def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
-                 alpha_start=None, beta_init=None, prior=None, fixed=None, max_iter=100, tol=1e-6):
+                 alpha_start=None, beta_init=None, prior=None, fixed=None, alpha_rows=None, max_iter=100, tol=1e-6):
     """Alternating non-negative least squares for y ~ alpha[ridx] * (X @ beta).
 
     Without a prior, beta is shrunk lightly towards the pooled intensity and alpha towards the
@@ -1518,6 +1530,8 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
     the pooled values instead, with a strength set by the pooled uncertainty and the data noise.
     Regions marked `fixed` (the "global" pseudo-Region) keep alpha = 1: their multiplier cannot be
     told apart from their services' intensity, so those services carry the whole intensity.
+    With `alpha_rows`, each Region's multiplier is fitted on those rows only (EC2 and S3, reported
+    where they run), while the services are fitted on every row.
     """
     n_regions, p = len(region_spend), X.shape[1]
     fixed = np.zeros(n_regions, bool) if fixed is None else np.asarray(fixed, bool)
@@ -1531,11 +1545,17 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
     u = o = 0.0
     # Sufficient statistics per Region, computed once: every step below needs only these
     Gr, hr = np.zeros((n_regions, p, p)), np.zeros((n_regions, p))
+    Ga, ha = (Gr, hr) if alpha_rows is None else (np.zeros((n_regions, p, p)), np.zeros((n_regions, p)))
     for r in np.unique(ridx[w > 0]):
         m = (ridx == r) & (w > 0)
         Xm = X[m]
         Xw = Xm * w[m][:, None]
         Gr[r], hr[r] = Xw.T @ Xm, Xw.T @ y[m]
+        if alpha_rows is not None and alpha_rows[r] is not None:
+            sel = alpha_rows[r][m]
+            Ga[r], ha[r] = Xw[sel].T @ Xm[sel], Xw[sel].T @ y[m][sel]
+        elif alpha_rows is not None:
+            Ga[r], ha[r] = Gr[r], hr[r]
         del Xm, Xw
     G = np.zeros((p, p))
     it = 0
@@ -1566,8 +1586,8 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
         beta_new, _ = nnls(R, np.linalg.solve(R.T, hp), maxiter=50 * p)
 
         # alpha step: closed form per Region, shrunk towards its prior
-        num = hr @ beta_new
-        den = np.einsum("rij,i,j->r", Gr, beta_new, beta_new)
+        num = ha @ beta_new
+        den = np.einsum("rij,i,j->r", Ga, beta_new, beta_new)
         kappa = alpha_shrink * float(np.median(den[den > 0])) if (den > 0).any() else 0.0
         a_target, kap = ec2_prior.copy(), np.full(n_regions, kappa)
         if prior is not None:
@@ -1608,6 +1628,21 @@ def _alpha_init(ds: Dataset, y, mult):
     return np.where(np.isfinite(a) & (a > 0), a, 1.0)
 
 
+ALPHA_MIN_SHARE = 0.10  # a Region's multiplier comes from its EC2 and S3 rows when they hold this share of its spend
+
+
+def _alpha_rows(ds: Dataset, mult, cfg: Settings):
+    """Per Region, the rows its multiplier is fitted on (None: all of them), or None throughout."""
+    buckets = [b.strip() for b in str(cfg.alpha_buckets).split(",") if b.strip()]
+    if not buckets or "all" in buckets:
+        return None
+    R = len(ds.regions)
+    sel = np.isin(ds.bucket, buckets)
+    spend = np.bincount(ds.ridx, weights=ds.row_spend * mult, minlength=R)
+    own = np.bincount(ds.ridx[sel], weights=(ds.row_spend * mult)[sel], minlength=R)
+    return [sel if spend[r] > 0 and own[r] >= ALPHA_MIN_SHARE * spend[r] else None for r in range(R)]
+
+
 def fit_group(ds: Dataset, y, w, mult, cfg: Settings, prior=None):
     """Fit one scope group on the rows where mult > 0 (mult = row multiplicity)."""
     m = mult > 0
@@ -1615,11 +1650,13 @@ def fit_group(ds: Dataset, y, w, mult, cfg: Settings, prior=None):
     region_spend = np.bincount(ds.ridx[m], weights=ds.row_spend[m] * mult[m], minlength=R)
     a0 = _alpha_init(ds, y, mult)
     fixed = np.array([r == "global" for r in ds.regions])
+    alpha_rows = _alpha_rows(ds, mult, cfg)
     # Rows left out carry zero weight, which removes them from every sum without copying X
     args = (ds.X, y, ds.ridx, w * mult, region_spend, cfg.ridge, cfg.alpha_shrink, a0)
-    res = fit_bilinear(*args, fixed=fixed)
+    res = fit_bilinear(*args, fixed=fixed, alpha_rows=alpha_rows)
     if prior is not None:
-        res = fit_bilinear(*args, alpha_start=res["alpha"], beta_init=res["beta"], prior=prior, fixed=fixed)
+        res = fit_bilinear(*args, alpha_start=res["alpha"], beta_init=res["beta"], prior=prior, fixed=fixed,
+                           alpha_rows=alpha_rows)
     alpha = np.where(region_spend > 0, res["alpha"], np.nan)  # Region absent from this sample
     return alpha, res["beta"], res
 
@@ -1934,10 +1971,11 @@ def print_summary(ds: Dataset, validation: dict, cfg: Settings):
 # Diagnose command
 # ---------------------------------------------------------------------------
 
-DIAGNOSE_SPECS = [  # label, EC2/S3 components, cross-bucket copies
-    ("whole services", False, False),
-    ("components", True, False),
-    ("components + EC2 extras in Other", True, True),
+DIAGNOSE_SPECS = [  # label, EC2/S3 components, cross-bucket copies, buckets the Region multipliers come from
+    ("whole services", False, False, None),
+    ("components", True, False, None),
+    ("components + EC2 extras in Other", True, True, None),
+    ("same, multipliers from all buckets", True, True, "all"),
 ]
 DIAGNOSE_POWERS = (1.0, 0.5, 0.0)
 
@@ -1975,6 +2013,18 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
     for mth in kg.index:
         say(f"   {'':15}{mth:<8}" + "".join(f"{(kg.loc[mth, b] / usd.loc[mth, b]) if usd.loc[mth, b] else float('nan'):11.3f}"
                                          for b in BUCKETS))
+    sm["region"] = _cat(spend["region"], norm_region)[sm.index]
+    cr = cm.assign(region=cm["region"].map(norm_region)).groupby(["region", "bucket"])["total_lbm_kg"].sum().unstack()
+    sr = sm.groupby(["region", "bucket"], observed=True)["spend_usd"].sum().unstack()
+    bed = sm[sm["service"].astype(str).str.contains("Bedrock", case=False).to_numpy()].groupby(
+        "region", observed=True)["spend_usd"].sum()
+    say(f"   kg/$ by Region:  {'Region':<16}{'list $k':>9}" + "".join(f"{b:>8}" for b in ("EC2", "S3", "Other"))
+        + f"{'Bedrock $k':>12}{'Other t':>9}")
+    for r in sr.sum(axis=1).sort_values(ascending=False).index[:14]:
+        ratio = lambda b: (cr.loc[r, b] / sr.loc[r, b]) if r in cr.index and b in cr and b in sr and sr.loc[r, b] > 0 \
+            and np.isfinite(cr.loc[r, b]) else float("nan")
+        say(f"   {'':17}{str(r):<16}{sr.loc[r].sum() / 1000:9.0f}" + "".join(f"{ratio(b):8.3f}" for b in ("EC2", "S3", "Other"))
+            + f"{bed.get(r, 0.0) / 1000:12.1f}{(cr.loc[r, 'Other'] if r in cr.index and 'Other' in cr else 0) / 1000:9.0f}")
     for svc in SERVICE_COMPONENTS:
         if "component" in sm:
             mix = sm[(sm["service"] == svc).to_numpy()].groupby("component", observed=True)["spend_usd"].sum()
@@ -1984,16 +2034,22 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
 
     # 2. The same data fitted several ways
     say("\n2. Fit options (in-sample WAPE of account totals; holdout = Other bucket on held-out accounts)")
-    say(f"   {'features':<34}{'weights':>8}{'EC2':>7}{'S3':>7}{'Other':>7}{'holdout':>9}{'baseline':>9}{'gain':>7}")
+    say(f"   {'features':<36}{'weights':>8}{'EC2':>7}{'S3':>7}{'Other':>7}{'holdout':>9}{'baseline':>9}{'gain':>7}")
     results, best, best_comp = [], None, None
     has_components = "component" in sm and (sm["component"] != "").any()
-    for label, comp, cross in DIAGNOSE_SPECS:
+    prepared = {}
+    for label, comp, cross, alpha_from in DIAGNOSE_SPECS:
         if comp and not has_components:
             say(f"   {label:<34} skipped: spend.csv has no component column (rerun pull)")
             continue
-        ds = ds0 if not comp else prepare(carbon, spend, replace(cfg, components=comp, cross_bucket=cross))
+        if (comp, cross) not in prepared:
+            prepared.clear()  # one prepared dataset at a time, besides the best one
+            prepared[(comp, cross)] = ds0 if not comp else prepare(carbon, spend, replace(cfg, components=comp,
+                                                                                         cross_bucket=cross))
+        ds = prepared[(comp, cross)]
         for power in DIAGNOSE_POWERS:
-            c = replace(cfg, components=comp, cross_bucket=cross, weight_power=power, bootstrap=0)
+            c = replace(cfg, components=comp, cross_bucket=cross, weight_power=power, bootstrap=0,
+                        alpha_buckets=alpha_from or cfg.alpha_buckets)
             w = _weights(ds, c)
             full = np.ones(len(ds.row_spend))
             fits = {g: fit_group(ds, y, w, full, c) for g, y in ds.targets.items()}
@@ -2006,14 +2062,14 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
             if comp and (best_comp is None or score > best_comp[0]):
                 best_comp = (score, label, power, ds, fits)
             del fits
-            say(f"   {label:<34}{power:8.1f}{pct(cal.get('EC2')):>7}{pct(cal.get('S3')):>7}{pct(cal.get('Other')):>7}"
+            say(f"   {label:<36}{power:8.1f}{pct(cal.get('EC2')):>7}{pct(cal.get('S3')):>7}{pct(cal.get('Other')):>7}"
                 f"{pct(cv['other_wape_model']):>9}{pct(cv['other_wape_baseline']):>9}{pct(cv['improvement']):>7}")
             log.info("Diagnose: %s, weight power %.1f done", label, power)
 
     # 3. Coefficients of the option that does best on held-out accounts (with components, when there are some)
     _, label, power, ds, fits = best_comp or best
     say(f"\n3. Coefficients, best option{' with components' if best_comp else ''}: {label}, weights {power:.1f} "
-        "(kg per list-price $, at alpha = 1)")
+        f"(kg per list-price $, at alpha = 1; multipliers from {cfg.alpha_buckets if 'all' not in label else 'all'})")
     say(f"   {'feature':<36}{'bucket':<11}{'share':>7}{'accts':>7}{'scope2':>9}{'s1+3':>9}{'total':>9}")
     fst = ds.feature_stats.set_index("feature")
     order = [f for f in ds.features if bucket_of(f) != "Other" or f == LONG_TAIL]
@@ -2706,6 +2762,8 @@ def main(argv=None):
         sp.add_argument("--alpha-shrink", type=float, default=d.alpha_shrink)
         sp.add_argument("--weight-power", type=float, default=d.weight_power,
                         help="0 = plain least squares (large rows count most), 1 = every row counts alike")
+        sp.add_argument("--alpha-buckets", default=d.alpha_buckets,
+                        help="buckets the Region multipliers are fitted on, e.g. EC2,S3 (default) or all")
         sp.add_argument("--no-components", dest="components", action="store_false",
                         help="fit EC2 and S3 as whole services, not by usage component")
         sp.add_argument("--no-cross-bucket", dest="cross_bucket", action="store_false",

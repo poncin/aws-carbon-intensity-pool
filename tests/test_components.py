@@ -101,6 +101,19 @@ def total_beta(ds, fits, feature):
 def test_usage_types_map_to_components():
     cases = {
         ("AmazonEC2", "EUW3-BoxUsage:m6i.xlarge"): "compute",
+        ("AmazonEC2", "EU-BoxUsage:mac2.metal"): "compute",
+        ("AmazonEC2", "EU-BoxUsage:m7i-flex.large"): "compute",
+        ("AmazonEC2", "EU-BoxUsage:m7g.large"): "compute-graviton",
+        ("AmazonEC2", "EU-SpotUsage:c6gn.xlarge"): "compute-graviton",
+        ("AmazonEC2", "EU-BoxUsage:t4g.micro"): "compute-graviton",
+        ("AmazonEC2", "EU-BoxUsage:is4gen.xlarge"): "compute-graviton",
+        ("AmazonEC2", "EU-BoxUsage:t3.medium"): "compute-burst",
+        ("AmazonEC2", "EU-CPUCredits:t3"): "compute-burst",
+        ("AmazonEC2", "EU-BoxUsage:c5.2xlarge"): "compute-c",
+        ("AmazonEC2", "EU-UnusedBox:r5.large"): "compute-r",
+        ("AmazonEC2", "EU-DedicatedUsage:z1d.large"): "compute-r",
+        ("AmazonEC2", "EU-BoxUsage:i4i.xlarge"): "compute-storage",
+        ("AmazonEC2", "EU-BoxUsage:d3.xlarge"): "compute-storage",
         ("AmazonEC2", "EU-SpotUsage:g5.2xlarge"): "accelerated",
         ("AmazonEC2", "EU-ReservedHostUsage:u-6tb1"): "highmem",
         ("AmazonEC2", "EU-BoxUsage:x2idn.16xlarge"): "highmem",
@@ -113,11 +126,15 @@ def test_usage_types_map_to_components():
         ("AmazonS3", "EU-TimedStorage-ByteHrs"): "storage",
         ("AmazonS3", "EU-TimedStorage-INT-FA-ByteHrs"): "storage",
         ("AmazonS3", "EU-TimedStorage-SIA-ByteHrs"): "infrequent",
-        ("AmazonS3", "EU-TimedStorage-GIR-ByteHrs"): "infrequent",
-        ("AmazonS3", "EU-TimedStorage-INT-AIA-ByteHrs"): "infrequent",
-        ("AmazonS3", "EU-TimedStorage-GDA-ByteHrs"): "archive",
+        ("AmazonS3", "EU-TimedStorage-ZIA-ByteHrs"): "infrequent",
+        ("AmazonS3", "EU-TimedStorage-INT-IA-ByteHrs"): "infrequent",
+        ("AmazonS3", "EU-TimedStorage-GIR-ByteHrs"): "instant-archive",
+        ("AmazonS3", "EU-TimedStorage-INT-AIA-ByteHrs"): "instant-archive",
+        ("AmazonS3", "EU-TimedStorage-GDA-ByteHrs"): "deep-archive",
+        ("AmazonS3", "EU-TimedStorage-INT-DAA-ByteHrs"): "deep-archive",
         ("AmazonS3", "EU-TimedStorage-INT-AA-ByteHrs"): "archive",
         ("AmazonS3", "EU-TimedStorage-GlacierByteHrs"): "archive",
+        ("AmazonS3", "EUW1-TimedStorage-XZ-ByteHrs"): "express",
         ("AmazonS3", "EU-Requests-Tier1"): "requests",
         ("AmazonS3", "EU-Select-Scanned-Bytes"): "requests",
         ("AmazonS3", "EU-DataTransfer-Out-Bytes"): "transfer",
@@ -158,9 +175,11 @@ def test_baseline_ignores_the_cross_bucket_copies(data):
 
 def test_small_components_join_other(data):
     carbon, spend = data
-    extra = spend[spend["component"] == "compute"].head(3).assign(component="highmem")
-    ds = m.prepare(carbon, pd.concat([spend, extra]), m.Settings(bootstrap=0))
-    assert "AmazonEC2:highmem" not in ds.features and "AmazonEC2:other" in ds.features
+    extra = spend[spend["component"] == "compute"].head(3)
+    ds = m.prepare(carbon, pd.concat([spend, extra.assign(component="highmem"), extra.assign(component="compute-c")]),
+                   m.Settings(bootstrap=0))
+    assert "AmazonEC2:highmem" not in ds.features and "AmazonEC2:other" in ds.features  # a few rows: merged
+    assert "AmazonEC2:compute-c" not in ds.features and ds.service_mix["AmazonEC2"]["AmazonEC2:compute"] > 0.5
 
 
 def test_fit_predict_export_with_components(data, tmp_path):
@@ -196,9 +215,10 @@ def test_fit_predict_export_with_components(data, tmp_path):
 def test_diagnose_compares_the_options(data):
     carbon, spend = data
     report = m.diagnose(carbon, spend, m.Settings(folds=3))
-    for label, _, _ in m.DIAGNOSE_SPECS:
+    for label, *_ in m.DIAGNOSE_SPECS:
         assert report.count(label) >= 3
-    assert "best option with components: components + EC2 extras in Other" in report
+    best = report.split("best option with components: ")[1].split(",")[0]
+    assert best in ("components + EC2 extras in Other", "same")  # the copies win; multipliers tie here
     assert "AmazonEC2 spend by component" in report and "AmazonEC2:ebs@Other" in report
 
 
@@ -242,3 +262,29 @@ def test_bedrock_keeps_its_own_coefficient_however_small():
     ds = m.prepare(carbon, pd.concat([spend, extra], ignore_index=True), m.Settings(bootstrap=0))
     assert {"AmazonBedrock", "AmazonBedrockAgentCore"} <= set(ds.features)
     assert "AmazonTinyService" not in ds.features and m.LONG_TAIL in ds.features
+
+
+def test_region_multipliers_from_ec2_and_s3_resist_carbon_reported_elsewhere():
+    """Bedrock billed in eu-west-3 while its carbon shows up in eu-west-1: only the Other rows disagree."""
+    carbon, spend = make_data(n_accounts=200)
+    users = sorted(spend.loc[spend["region"] == "eu-west-3", "account_id"].unique())[:40]
+    months = sorted(spend["month"].unique())
+    bedrock = pd.DataFrame([(mth, a, "eu-west-3", "AmazonBedrock", "", "Other", 200.0, "list")
+                            for a in users for mth in months], columns=spend.columns)
+    kg = 30.0 * 200.0 * pd.Series(1.0, index=pd.MultiIndex.from_product([months, users]))
+    extra = pd.DataFrame({"month": [mth for mth, _ in kg.index], "account_id": [a for _, a in kg.index],
+                          "region": "eu-west-1", "bucket": "Other", "model_version": "v3.0.1",
+                          "scope2_lbm_kg": 0.6 * kg.to_numpy(), "scope1_kg": 0.012 * kg.to_numpy(),
+                          "scope3_lbm_kg": 0.388 * kg.to_numpy()})
+    extra["total_lbm_kg"] = extra[["scope1_kg", "scope2_lbm_kg", "scope3_lbm_kg"]].sum(axis=1)
+    carbon2 = pd.concat([carbon, extra], ignore_index=True)
+    spend2 = pd.concat([spend, bedrock], ignore_index=True)
+
+    def ratio(alpha_buckets):
+        cfg = m.Settings(bootstrap=0, weight_power=0.5, alpha_buckets=alpha_buckets)
+        ds = m.prepare(carbon2, spend2, cfg)
+        w = m._weights(ds, cfg)
+        a = m.fit_group(ds, ds.targets["scope1_3_lbm"], w, np.ones(len(ds.row_spend)), cfg)[0]
+        return a[ds.regions.index("eu-west-3")] / a[ds.regions.index("eu-west-1")]  # truth: 1.0
+
+    assert abs(ratio("EC2,S3") - 1) < 0.1 < abs(ratio("all") - 1)
