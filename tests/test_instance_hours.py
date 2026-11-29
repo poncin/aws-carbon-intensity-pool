@@ -238,3 +238,34 @@ def test_check_shows_ec2_usage_types_of_chosen_accounts_offline(tmp_path, capsys
     assert "EUW1-HostUsage:u-6tb1" in out and "host" in out
     assert "eu-west-3      EUW3-BoxUsage:m5.xlarge" in out and "3333" not in out  # only the chosen accounts
     assert "9999: no matching account ids" in out
+
+
+def test_xen_era_families_get_a_coefficient_apart():
+    # high-memory hosts: x1 on Xen-era hardware carries a third of x2idn's carbon per dollar
+    rng = np.random.default_rng(11)
+    spend, carbon = [], []
+    for a in range(120):
+        acct, old = f"{a:012d}", rng.random() < 0.4
+        fam, kg_usd = ("x1", 0.02) if old else ("x2idn", 0.06)
+        for mth in ("2026-01", "2026-02", "2026-03"):
+            x, r = 20000 * rng.lognormal(0, 0.5), 5000 * rng.lognormal(0, 0.5)
+            spend += [(mth, acct, "eu-west-1", "AmazonEC2", "highmem", fam, x),
+                      (mth, acct, "eu-west-1", "AmazonEC2", "compute-r", "r6i", r),
+                      (mth, acct, "eu-west-1", "AmazonS3", "storage", "", 0.2 * r)]
+            carbon += [(mth, acct, "eu-west-1", "EC2", (kg_usd * x + 0.065 * r) * rng.lognormal(0, 0.02)),
+                       (mth, acct, "eu-west-1", "S3", 0.2 * r * 0.03)]
+    spend = pd.DataFrame(spend, columns=["month", "account_id", "region", "service", "component", "family", "spend_usd"])
+    spend["bucket"], spend["price_basis"] = spend["service"].map(m.bucket_of), "list"
+    carbon = pd.DataFrame(carbon, columns=["month", "account_id", "region", "bucket", "kg"])
+    carbon["scope2_lbm_kg"], carbon["scope1_kg"], carbon["scope3_lbm_kg"] = 0.6 * carbon["kg"], 0.0, 0.4 * carbon["kg"]
+    carbon["total_lbm_kg"], carbon["model_version"] = carbon["kg"], "v3.0.1"
+    carbon = carbon.drop(columns="kg")
+    logging.disable(logging.WARNING)
+    ds0, _, cal0 = fit(carbon, spend)
+    ds, fits, cal = fit(carbon, spend, ec2_era=True)
+    logging.disable(logging.NOTSET)
+    assert "AmazonEC2:highmem-xen" in ds.features and "AmazonEC2:highmem-xen" not in ds0.features
+    kg = lambda f: sum(g[1][ds.features.index(f)] for g in fits.values())
+    assert kg("AmazonEC2:highmem-xen") / kg("AmazonEC2:highmem") == pytest.approx(1 / 3, rel=0.1)
+    assert cal["EC2"] < 0.03 < cal0["EC2"]
+    assert ds.component_feature["AmazonEC2:highmem-xen"] == "AmazonEC2:highmem-xen"

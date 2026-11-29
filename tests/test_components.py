@@ -220,7 +220,7 @@ def test_diagnose_compares_the_options(data):
     for label, ov in m.DIAGNOSE_SPECS:  # this spend file has no normalized hours or families
         if ov.get("ec2_unit") == "hours":
             assert f"{label:<36} skipped: spend.csv has no normalized hours" in report
-        elif ov.get("ec2_split") == "family":
+        elif ov.get("ec2_split") == "family" or ov.get("ec2_era"):
             assert f"{label:<36} skipped: spend.csv has no instance families" in report
         else:
             assert report.count(label) >= 3

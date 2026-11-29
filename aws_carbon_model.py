@@ -148,6 +148,11 @@ INSTANCE_HOURS_RE = re.compile(r"^(?P<pre>[A-Z0-9]+-)?(?:BoxUsage|SpotUsage|Dedi
                                r":(?P<family>[a-z0-9-]+)\.(?P<size>[a-z0-9-]+)$")
 SIZE_FACTORS = {"nano": 0.25, "micro": 0.5, "small": 1.0, "medium": 2.0, "large": 4.0, "xlarge": 8.0}
 HOST_USAGE_RE = re.compile(r"^(?:[A-Z0-9]+-)?HostUsage:(?P<family>[a-z0-9-]+)$")
+# Instance families on Xen-era hardware: those not on AWS's list of instances built on the Nitro System
+# (docs.aws.amazon.com/ec2/latest/instancetypes/ec2-nitro-instances.html). A closed list: no new family is Xen-based.
+# i3.metal is on Nitro, but its family is counted here with the virtualized sizes.
+XEN_FAMILIES = frozenset({"t1", "t2", "m1", "m2", "m3", "m4", "c1", "c3", "c4", "cc1", "cc2", "cg1", "cr1", "r3", "r4",
+                          "x1", "x1e", "i2", "i3", "d2", "h1", "hs1", "g2", "g3", "g3s", "p2", "p3", "f1"})
 # Components that may be reported under "Other" rather than their service's bucket: each also gets a
 # coefficient in the Other bucket (feature "<service>:<component>@Other"), and the fit decides
 CROSS_BUCKET = {"AmazonEC2:ebs": "Other", "AmazonEC2:snapshot": "Other", "AmazonEC2:nat": "Other",
@@ -1056,7 +1061,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             log.info("%s by component: %s", svc, ", ".join(f"{c} {100 * v / t:.0f}%" for c, v in
                                                           sorted(mix.items(), key=lambda kv: -kv[1])))
     if hour_mix:
-        inst = sum(v for c, v in mixes.get("AmazonEC2", {}).items() if c.startswith("compute") or c in ("accelerated", "highmem"))
+        inst = sum(v for c, v in mixes.get("AmazonEC2", {}).items() if is_instance_component(c))
         log.info("EC2 instances in normalized hours: %.0f%% of their spend; list $ per normalized hour: %s",
                  100 * sum(v for _, v in hour_mix.values()) / max(inst, 1e-12),
                  ", ".join(f"{c} {v / h:.4f}" for c, (h, v) in sorted(hour_mix.items(), key=lambda kv: -kv[1][1])))
@@ -1372,6 +1377,7 @@ class Settings:
     cross_bucket: bool = True    # EC2 volumes, transfer and NAT also get a coefficient in the Other bucket
     ec2_unit: str = "usd"        # EC2 instances by list-price dollars ("hours": by normalized instance-hours)
     ec2_split: str = "component"  # EC2 instances by component ("family": a coefficient per instance family)
+    ec2_era: bool = False         # Xen-era instance families apart from Nitro ones, in each component ("-xen")
     family_spread: float = 0.5    # with families: their expected spread around their component's average (0 = no pull)
 
 
@@ -1500,6 +1506,30 @@ INSTANCE_COMPONENTS = ("compute", "compute-graviton", "compute-burst", "compute-
                        "accelerated", "highmem")
 
 
+def is_instance_component(c: str) -> bool:
+    """compute-r, its Xen-era part compute-r-xen, or the Xen-era catch-all xen."""
+    c = str(c)
+    return c in INSTANCE_COMPONENTS or c == "xen" or (c.endswith("-xen") and c[:-4] in INSTANCE_COMPONENTS)
+
+
+def _era_components(spend: pd.DataFrame) -> pd.Categorical:
+    """Instance usage of Xen-era families moves to its component's "-xen" part ("highmem" -> "highmem-xen")."""
+    fam = _cat(spend["family"], _text)
+    comp = spend["component"]
+    fc = fam.cat.codes.to_numpy().astype(np.int64)
+    cc = comp.cat.codes.to_numpy().astype(np.int64)
+    fcats, ccats = list(fam.cat.categories), list(comp.cat.categories)
+    width = len(fcats) + 1
+    uk, inv = np.unique(cc * width + fc + 1, return_inverse=True)
+    labels = []
+    for k in uk:
+        c, f = ccats[k // width], (fcats[k % width - 1] if k % width else "")
+        labels.append(f"{c}-xen" if f in XEN_FAMILIES and c in INSTANCE_COMPONENTS else c)
+    cats = sorted(set(labels))
+    pos = {x: i for i, x in enumerate(cats)}
+    return pd.Categorical.from_codes(np.array([pos[x] for x in labels], np.int64)[inv], cats)
+
+
 def _feature_groups(features, family_group: dict) -> dict | None:
     """EC2 instance features by component: each family, and the component's own feature for the rest."""
     if not family_group:
@@ -1509,7 +1539,7 @@ def _feature_groups(features, family_group: dict) -> dict | None:
         if "@" in f or not f.startswith("AmazonEC2:"):
             continue
         part = f.split(":", 1)[1]
-        g = family_group.get(part) or (part if part in INSTANCE_COMPONENTS else None)
+        g = family_group.get(part) or (part if is_instance_component(part) else None)
         if g:
             out[f] = g
     sizes = pd.Series(out).value_counts()
@@ -1564,6 +1594,8 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         spend["component"] = pd.Categorical([""] * len(spend))
     spend["component"] = _cat(spend["component"], _text)
     family_group = {}
+    if cfg.ec2_era and cfg.components and "family" in spend:
+        spend["component"] = _era_components(spend)
     if cfg.ec2_split == "family" and cfg.components and "family" in spend:
         spend["component"], family_group = _family_components(spend, cfg)
 
@@ -1594,8 +1626,9 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         sp = pairs[split]
         share = sp["usd"] / sp.groupby("service")["usd"].transform("sum")
         small = split & pairs.index.isin(sp.index[((share < cfg.coverage) | (sp["n"] < cfg.min_accounts))
-                                                  & ~sp["feature"].str.endswith((":other", ":compute"))])
-        into = np.where(pairs["component"].str.startswith("compute-"), ":compute", ":other")
+                                                  & ~sp["feature"].str.endswith((":other", ":compute", ":xen"))])
+        into = np.where(pairs["component"].str.endswith("-xen"), ":xen",  # Xen-era hardware stays apart
+                        np.where(pairs["component"].str.startswith("compute-"), ":compute", ":other"))
         pairs.loc[small, "feature"] = pairs.loc[small, "service"] + into[small.to_numpy()]
         for svc, grp in pairs[split].groupby("service"):
             sh = grp.groupby("feature")["usd"].sum()
@@ -1788,9 +1821,12 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     oc = oc[ok]
     codes = np.array([apos[a] * len(months) + mpos[mth] for mth, a in oc.index], np.int64)
     size = len(acct_names) * len(months)
-    col = {"scope2_lbm": oc["scope2_lbm_kg"], "scope1_3_lbm": oc["scope1_kg"] + oc["scope3_lbm_kg"],
-           "total_lbm": oc["total_lbm_kg"]}
-    other_totals = {g: np.bincount(codes, weights=col[g].to_numpy(float), minlength=size) for g in targets}
+    if oc.empty:  # no Other carbon at all
+        other_totals = {g: np.zeros(size) for g in targets}
+    else:
+        col = {"scope2_lbm": oc["scope2_lbm_kg"], "scope1_3_lbm": oc["scope1_kg"] + oc["scope3_lbm_kg"],
+               "total_lbm": oc["total_lbm_kg"]}
+        other_totals = {g: np.bincount(codes, weights=col[g].to_numpy(float), minlength=size) for g in targets}
     own = np.array(["@" not in f for f in features])
     return Dataset(
         X=X,
@@ -2186,7 +2222,7 @@ def cross_validate(ds: Dataset, cfg: Settings, w, priors=None) -> dict:
         wm = account_wape(ds.account[other], y[other], pm[other])
         wb = account_wape(ds.account[other], y[other], pb[other])
         out[g] = {"other_wape_model": wm, "other_wape_baseline": wb,
-                  "improvement": (1 - wm / wb) if wb and wb > 0 else float("nan")}
+                  "improvement": (1 - wm / wb) if wb and wb > 1e-6 else float("nan")}  # no gain over a perfect ratio
         for b in ("EC2", "S3"):  # the reported buckets on held-out accounts too
             mb = ds.bucket == b
             out[g][f"{b.lower()}_wape_holdout"] = account_wape(ds.account[mb], y[mb], pm[mb]) \
@@ -2408,12 +2444,13 @@ DIAGNOSE_SPECS = [  # label, settings that differ from the defaults
     ("whole services", {"components": False, "cross_bucket": False}),
     ("components, one multiplier set", {"alpha_buckets": "all", "split_alpha": False}),
     ("components, Other's own multipliers", {}),
-    ("same, EC2 by instance family", {"ec2_split": "family", "family_spread": 0.0}),
+    ("same, Xen-era instances apart", {"ec2_era": True}),
     ("same, families pulled to component", {"ec2_split": "family"}),
+    ("same, Xen apart, families pulled", {"ec2_era": True, "ec2_split": "family"}),
 ]
 DIAGNOSE_KEYS = ("components", "cross_bucket", "alpha_buckets", "other_level", "split_alpha", "ec2_unit", "ec2_split",
-                 "family_spread")
-PREPARE_KEYS = ("components", "cross_bucket", "other_level", "split_alpha", "ec2_unit", "ec2_split")
+                 "ec2_era", "family_spread")
+PREPARE_KEYS = ("components", "cross_bucket", "other_level", "split_alpha", "ec2_unit", "ec2_split", "ec2_era")
 DIAGNOSE_POWERS = (1.0, 0.5, 0.0)
 
 
@@ -2479,6 +2516,14 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
                 r"compute|accelerated|highmem").to_numpy()]["spend_usd"].sum()
             say(f"   EC2 instances in normalized hours: {pct(hc['u'].sum() / max(inst, 1e-12)).strip()} of their spend; "
                 "list $ per normalized hour: " + ", ".join(f"{c} {r.u / r.h:.4f}" for c, r in hc.iterrows()))
+    if "family" in spend:
+        fam = pd.DataFrame({"family": _cat(spend["family"], _text)[sm.index], "usd": sm["spend_usd"]})
+        fam = fam[(sm["service"] == "AmazonEC2").to_numpy()].groupby("family", observed=True)["usd"].sum()
+        inst_usd = float(fam[fam.index != ""].sum())
+        xen = fam[fam.index.isin(XEN_FAMILIES)].sort_values(ascending=False)
+        if inst_usd > 0:
+            say(f"   EC2 instance spend on Xen-era families (not on the Nitro System): {pct(xen.sum() / inst_usd).strip()}"
+                + (": " + ", ".join(f"{f} {pct(v / inst_usd).strip()}" for f, v in xen.head(10).items()) if len(xen) else ""))
 
     # 2. The same data fitted several ways
     say("\n2. Fit options (in-sample WAPE of account totals; EC2 out and holdout: on held-out accounts, holdout = Other)")
@@ -2505,7 +2550,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
         if spec["ec2_unit"] == "hours" and not has_hours:
             say(f"   {label:<36} skipped: spend.csv has no normalized hours (rerun pull with --skip-carbon)")
             continue
-        if spec["ec2_split"] == "family" and not has_family:
+        if (spec["ec2_split"] == "family" or spec["ec2_era"]) and not has_family:
             say(f"   {label:<36} skipped: spend.csv has no instance families (rerun pull with --skip-carbon)")
             continue
         key = tuple(spec[k] for k in PREPARE_KEYS)
@@ -2606,6 +2651,8 @@ def _fit_flags(c: Settings) -> list:
             out.append(f"{flag} {getattr(c, key)}")
     if c.split_alpha != d.split_alpha:
         out.append("--split-alpha" if c.split_alpha else "--shared-alpha")
+    if c.ec2_era and not d.ec2_era:
+        out.append("--ec2-era")
     if c.ec2_split == "family" and c.family_spread != d.family_spread:
         out.append(f"--family-spread {c.family_spread:g}")
     return out
@@ -2739,6 +2786,8 @@ def instance_line(model: dict, region: str, instance: str, hours: float) -> tupl
     price = lambda f: known[f].get(region) or known[f]["all"] * index
     comp = component_of("AmazonEC2", f"BoxUsage:{instance}")
     cf = model.get("component_feature", {})
+    if mt["family"] in XEN_FAMILIES and f"AmazonEC2:{comp}-xen" in cf:
+        comp = f"{comp}-xen"
     feature = cf.get(f"AmazonEC2:{mt['family']}") or cf.get(f"AmazonEC2:{comp}", f"AmazonEC2:{comp}")
     nh = hours * factor
     if feature in known and feature in model["features"]:
@@ -3415,6 +3464,8 @@ def main(argv=None):
                         help="EC2 instances by list-price dollars (default) or by normalized instance-hours")
         sp.add_argument("--ec2-split", choices=["component", "family"], default=d.ec2_split,
                         help="EC2 instances by component (default) or with a coefficient per instance family")
+        sp.add_argument("--ec2-era", action="store_true", default=d.ec2_era,
+                        help="fit Xen-era instance families (x1, x1e, m4, t2, c4, r4...) apart from Nitro ones")
         sp.add_argument("--family-spread", type=float, default=d.family_spread,
                         help="with --ec2-split family: how far families may sit from their component's average, "
                              "as a share of it (default 0.5; 0 = fitted freely)")
