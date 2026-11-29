@@ -139,6 +139,10 @@ def test_usage_is_valued_at_public_prices(tmp_path):
     assert comp["compute"] == pytest.approx(820 * 0.112) and comp["ebs"] == pytest.approx(500 * 0.0928)
     assert comp["transfer"] == pytest.approx(2000 * 0.01) and comp["other"] == pytest.approx(5)  # EUW3-Mystery
     assert set(out.loc[out["service"] == "AmazonRDS", "component"]) == {""}
+    hours = out.groupby(["service", "component"])[["normalized_hours", "normalized_hours_usd"]].sum()
+    assert hours.loc[("AmazonEC2", "compute"), "normalized_hours"] == pytest.approx(820 * 4)  # a large counts 4
+    assert hours.loc[("AmazonEC2", "compute"), "normalized_hours_usd"] == pytest.approx(820 * 0.112)
+    assert hours.drop(("AmazonEC2", "compute"))["normalized_hours"].sum() == 0  # volumes, RDS, Marketplace: none
 
     cached = json.loads((tmp_path / "prices.json").read_text())
     assert cached["AmazonEC2|EUW3-SpotUsage:m5.large"] is None  # lookups by name: Spot has no price of its own

@@ -65,7 +65,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.0"
+SCRIPT_VERSION = "0.3.1"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -140,6 +140,13 @@ SERVICE_COMPONENTS = {
     ],
 }
 _COMPONENT_RES = {s: [(c, re.compile(rx)) for c, rx in rules] for s, rules in SERVICE_COMPONENTS.items()}
+
+# Normalized instance-hours: AWS allocates a rack's EC2 carbon to its instances by normalized instance-hours,
+# where an hour of a large counts 4, an xlarge 8 and a 24xlarge 192, whatever the instance costs. Instance
+# hours are recognized from the usage type: "EUW1-BoxUsage:m5.xlarge", "SpotUsage:c6g.2xlarge"...
+INSTANCE_HOURS_RE = re.compile(r"^(?P<pre>[A-Z0-9]+-)?(?:BoxUsage|SpotUsage|DedicatedUsage|UnusedBox|UnusedDed)"
+                               r":(?P<family>[a-z0-9-]+)\.(?P<size>[a-z0-9-]+)$")
+SIZE_FACTORS = {"nano": 0.25, "micro": 0.5, "small": 1.0, "medium": 2.0, "large": 4.0, "xlarge": 8.0}
 # Components that may be reported under "Other" rather than their service's bucket: each also gets a
 # coefficient in the Other bucket (feature "<service>:<component>@Other"), and the fit decides
 CROSS_BUCKET = {"AmazonEC2:ebs": "Other", "AmazonEC2:snapshot": "Other", "AmazonEC2:nat": "Other",
@@ -179,6 +186,44 @@ def component_of(service, usage_type) -> str:
         return ""
     ut = str(usage_type)
     return next(c for c, rx in rules if rx.search(ut))
+
+
+def size_factor(size: str) -> float | None:
+    """AWS's normalization factor of an instance size: large 4, xlarge 8, 24xlarge 192, metal-24xl 192.
+    None for a bare-metal size without a number ("metal"), which counts as its family's equivalent size."""
+    s = str(size)
+    if s in SIZE_FACTORS:
+        return SIZE_FACTORS[s]
+    mt = re.fullmatch(r"(?:metal-)?(\d+)xl(?:arge)?", s)
+    return 8.0 * int(mt.group(1)) if mt else None
+
+
+def normalized_hour_factors(usage_types, price_of) -> np.ndarray:
+    """Normalized instance-hours per unit (hour) of each usage type; NaN for usage that is not instance-hours.
+
+    A bare-metal instance gets the factor of the virtualized size AWS prices alike: its list price divided
+    by the family's list price per normalized hour, from the sized usage types of the same Region prefix.
+    Without a priced sibling, it is left out (NaN) and stays valued in dollars.
+    """
+    out = np.full(len(usage_types), np.nan)
+    per_hour, metal = {}, []
+    for i, u in enumerate(usage_types):
+        mt = INSTANCE_HOURS_RE.match(str(u))
+        if not mt:
+            continue
+        key, f = (mt["pre"] or "", mt["family"]), size_factor(mt["size"])
+        if f is None:
+            metal.append((i, key, u))
+            continue
+        out[i] = f
+        p = price_of(u)
+        if p:
+            per_hour.setdefault(key, []).append(p / f)
+    for i, key, u in metal:
+        p = price_of(u)
+        if p and key in per_hour:
+            out[i] = p / float(np.median(per_hour[key]))
+    return out
 
 
 def _is_global(region) -> bool:
@@ -899,8 +944,9 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             wanted.setdefault(code_of[name], set()).update(_unit_usage_types(ck.dir / "services" / _slug(name)))
     prices = public_prices(session, wanted, candidates, cache_path)
 
+    sums = ["spend_usd", "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
     out_cols = ["month", "account_id", "region", "service", "component", "bucket", "spend_usd", "price_basis",
-                "billed_without_list_usd"]
+                "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
     tmp_path = spend_path.with_name(spend_path.name + ".part") if spend_path else None
     gz = "gzip" if spend_path and spend_path.name.endswith(".gz") else None
     if tmp_path:
@@ -909,7 +955,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             if stale.exists():
                 stale.unlink()
         pd.DataFrame(columns=out_cols).to_csv(tmp_path, index=False, compression=gz)
-    outs, gap_parts, mixes, other_spend = [], [], {}, {}
+    outs, gap_parts, mixes, other_spend, hour_mix = [], [], {}, {}, {}
     total = listed = billed_total = 0.0
     for name in services:
         part = service_rows(name)
@@ -923,6 +969,12 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
         part["spend_usd"] = np.where(priced, qty * np.nan_to_num(unit), billed)
         part["price_basis"] = pd.Categorical(np.where(priced, "list", "billed"))
         part["billed_without_list_usd"] = np.where(priced, 0.0, billed)
+        hours = np.zeros(len(part))
+        if svc == "AmazonEC2":  # instance usage also in normalized instance-hours, and the list price of those
+            fac = normalized_hour_factors(list(uts), lambda u: prices.get((svc, u)))[codes]
+            hours = np.where(priced & ~np.isnan(fac), qty * np.nan_to_num(fac), 0.0)
+        part["normalized_hours"] = hours
+        part["normalized_hours_usd"] = np.where(hours > 0, part["spend_usd"].to_numpy(), 0.0)
         total += float(part["spend_usd"].clip(lower=0).sum())
         listed += float(part["spend_usd"].to_numpy()[priced].sum())
         billed_total += float(np.clip(billed, 0, None).sum())
@@ -933,13 +985,17 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
         rc = part["region"].cat
         part["region"] = _take([norm_region(r) for r in rc.categories], rc.codes.to_numpy())
         agg = part.groupby(["month", "account_id", "region", "component", "price_basis"], as_index=False, observed=True)[
-            ["spend_usd", "billed_without_list_usd"]].sum()
+            sums].sum()
         del part
         agg["account_id"] = agg["account_id"].astype(str).str.zfill(12)
         agg["service"], agg["bucket"] = svc, bucket_of(svc)
         if svc in SERVICE_COMPONENTS:
             for c, v in agg.groupby("component", observed=True)["spend_usd"].sum().items():
                 mixes.setdefault(svc, {})[c] = mixes.get(svc, {}).get(c, 0.0) + float(v)
+            for c, (h, v) in agg.groupby("component", observed=True)[["normalized_hours", "normalized_hours_usd"]].sum().iterrows():
+                if h > 0:
+                    acc = hour_mix.setdefault(str(c), [0.0, 0.0])
+                    acc[0], acc[1] = acc[0] + float(h), acc[1] + float(v)
         elif agg["bucket"].iat[0] == "Other":
             other_spend[svc] = other_spend.get(svc, 0.0) + float(agg["spend_usd"].sum())
         if tmp_path:
@@ -959,6 +1015,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
         agg["account_id"] = agg["account_id"].astype(str).str.zfill(12)
         agg["service"], agg["component"], agg["bucket"] = MARKETPLACE_FEATURE, "", "Other"
         agg["price_basis"], agg["billed_without_list_usd"] = "marketplace", 0.0
+        agg["normalized_hours"], agg["normalized_hours_usd"] = 0.0, 0.0
         usd = float(agg["spend_usd"].clip(lower=0).sum())
         market_usd, total, listed, billed_total = market_usd + usd, total + usd, listed + usd, billed_total + usd
         other_spend[MARKETPLACE_FEATURE] = other_spend.get(MARKETPLACE_FEATURE, 0.0) + float(agg["spend_usd"].sum())
@@ -989,13 +1046,18 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
         if t > 0:
             log.info("%s by component: %s", svc, ", ".join(f"{c} {100 * v / t:.0f}%" for c, v in
                                                           sorted(mix.items(), key=lambda kv: -kv[1])))
+    if hour_mix:
+        inst = sum(v for c, v in mixes.get("AmazonEC2", {}).items() if c.startswith("compute") or c in ("accelerated", "highmem"))
+        log.info("EC2 instances in normalized hours: %.0f%% of their spend; list $ per normalized hour: %s",
+                 100 * sum(v for _, v in hour_mix.values()) / max(inst, 1e-12),
+                 ", ".join(f"{c} {v / h:.4f}" for c, (h, v) in sorted(hour_mix.items(), key=lambda kv: -kv[1][1])))
     log.info("Largest Other services: %s", ", ".join(sorted(other_spend, key=lambda k: -other_spend[k])[:15]))
     if tmp_path:
         tmp_path.replace(spend_path)  # only a complete file replaces the previous one
         return None
     keys = ["month", "account_id", "region", "service", "component", "bucket", "price_basis"]
     out = pd.concat(outs, ignore_index=True) if outs else pd.DataFrame(columns=out_cols)
-    out = out.astype({c: str for c in keys}).groupby(keys, as_index=False)[["spend_usd", "billed_without_list_usd"]].sum()
+    out = out.astype({c: str for c in keys}).groupby(keys, as_index=False)[sums].sum()
     return out[out_cols]
 
 
@@ -1233,6 +1295,7 @@ class Settings:
     regional: bool = True          # Bedrock services get a coefficient per Region
     components: bool = True      # EC2 and S3 split into usage components, when spend.csv has them
     cross_bucket: bool = True    # EC2 volumes, transfer and NAT also get a coefficient in the Other bucket
+    ec2_unit: str = "hours"      # EC2 instances by normalized instance-hours ("usd": by list-price dollars)
 
 
 @dataclass
@@ -1257,6 +1320,8 @@ class Dataset:
     service_mix: dict | None = None  # service -> {component feature: share of its spend}
     acct_month: np.ndarray | None = None  # account x month code per row
     other_totals: dict | None = None      # scope group -> Other carbon per account x month code, all Regions
+    hour_price: dict | None = None        # EC2 list $ per normalized instance-hour, by feature and Region
+    component_feature: dict | None = None  # "AmazonEC2:compute-storage" -> the feature it was fitted as
 
 
 SPEND_TEXT = ["month", "account_id", "region", "service", "component", "price_basis", "bucket"]
@@ -1321,7 +1386,7 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     Works on category codes rather than strings, so millions of spend rows fit in CloudShell's memory.
     """
     carbon = carbon[[c for c in carbon.columns if c in CARBON_TEXT + ["model_version"] + CARBON_COLS]].copy()
-    spend = spend[[c for c in spend.columns if c in SPEND_TEXT + ["spend_usd"]]].copy()
+    spend = spend[[c for c in spend.columns if c in SPEND_TEXT + ["spend_usd", "normalized_hours", "normalized_hours_usd"]]].copy()
     for df in (carbon, spend):
         df["account_id"] = _cat(df["account_id"], lambda a: _text(a).strip().zfill(12))
         df["region"] = _cat(df["region"], norm_region)
@@ -1405,6 +1470,41 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     b_row = np.array([BUCKETS.index(b) for b in spend["bucket"].cat.categories], np.int32)[spend["bucket"].cat.codes.to_numpy()]
     m_cat, a_cat, r_cat = (spend[c].cat for c in ("month", "account_id", "region"))
     m_row, a_row, r_row = (c.codes.to_numpy().astype(np.int32) for c in (m_cat, a_cat, r_cat))
+    component_feature = {f"{a}:{b}": f for a, b, f in zip(pairs["service"], pairs["component"], pairs["feature"]) if b}
+
+    # EC2 instances by normalized instance-hours, the unit AWS allocates their carbon by. Each hour is valued at
+    # the average list price per normalized hour of its Region and feature, so a Region's feature keeps its total
+    # spend and its kg per $ meaning, while accounts are compared by hours rather than by what their instances cost
+    hour_price, hours_share = None, 0.0
+    if cfg.ec2_unit == "hours" and cfg.components and "normalized_hours" in spend:
+        nh = spend["normalized_hours"].fillna(0).to_numpy(float)
+        nu = spend["normalized_hours_usd"].fillna(0).to_numpy(float)
+        inst = (nh > 0) & (nu > 0)
+        if inst.any():
+            n_r, n_f = len(r_cat.categories), len(names)
+            cell = r_row[inst].astype(np.int64) * n_f + f_row[inst]
+            h = np.bincount(cell, weights=nh[inst], minlength=n_r * n_f)
+            u = np.bincount(cell, weights=nu[inst], minlength=n_r * n_f)
+            price = np.divide(u, h, out=np.zeros_like(u), where=h > 0)
+            usd = usd.copy()
+            usd[inst] = np.maximum(usd[inst] - nu[inst], 0.0) + nh[inst] * price[cell]
+            hf, uf = h.reshape(n_r, n_f), u.reshape(n_r, n_f)
+            overall = np.divide(uf.sum(axis=0), hf.sum(axis=0), out=np.zeros(n_f), where=hf.sum(axis=0) > 0)
+            at_overall = (hf * overall[None, :]).sum(axis=1)  # each Region's hours at the all-Region prices
+            region_names = [str(r) for r in r_cat.categories]
+            hour_price = {
+                "features": {names[j]: {"all": round(float(overall[j]), 6)}
+                             | {region_names[r]: round(float(uf[r, j] / hf[r, j]), 6) for r in np.flatnonzero(hf[:, j] > 0)}
+                             for j in np.flatnonzero(hf.sum(axis=0) > 0)},
+                "region_index": {region_names[r]: round(float(uf[r].sum() / at_overall[r]), 4)
+                                 for r in np.flatnonzero(at_overall > 0)},
+            }
+            ec2 = b_row == BUCKETS.index("EC2")
+            hours_share = round(float(nu[inst].sum() / max(usd[ec2].sum(), 1e-12)), 4)
+        del nh, nu
+    elif cfg.ec2_unit == "hours" and cfg.components and (spend["service"] == "AmazonEC2").any():
+        log.info("spend.csv has no normalized instance-hours: EC2 is fitted on dollars. Rerun pull with the same "
+                 "--start and --end (and --skip-carbon): it rebuilds the file from the saved pages")
     if split.any() and cfg.components and cfg.cross_bucket:
         # also offered to another bucket: the fit decides where their carbon is reported
         n0, take, add_f, add_b = len(f_row), [], [], []
@@ -1480,7 +1580,7 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
 
     # Rows kept: enough spend, and an account-month AWS reports carbon for; X is built for those only
     row_total = np.bincount(row_of, weights=usd, minlength=len(ukey))
-    info = {"rows_with_spend": int(len(ukey)), "list_price_share": round(list_share, 4)}
+    info = {"rows_with_spend": int(len(ukey)), "list_price_share": round(list_share, 4), "ec2_spend_in_hours": hours_share}
     keep_rows = row_total >= cfg.min_spend
     info["rows_below_min_spend"] = int((~keep_rows).sum())
     cells = pd.DataFrame({
@@ -1576,6 +1676,8 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         service_mix=service_mix,
         acct_month=acct_month,
         other_totals=other_totals,
+        hour_price=hour_price,
+        component_feature=component_feature,
     )
 
 
@@ -2087,6 +2189,8 @@ def run_fit(ds: Dataset, cfg: Settings, out_dir: Path, prior_doc: dict | None = 
         "feature_spend": {f: round(float(fstats.loc[f, "spend_usd"]), 2) for f in ds.features},
         "feature_global_only": dict(zip(ds.features, map(bool, ds.feature_global))),
         "service_mix": ds.service_mix or {},
+        "ec2_hour_price": ds.hour_price,
+        "component_feature": ds.component_feature or {},
         "regions": ds.regions,
         "region_accounts": {r: int(n) for r, n in ds.region_accounts.items()},
         "low_confidence_features": low_conf,
@@ -2110,6 +2214,10 @@ def print_summary(ds: Dataset, validation: dict, cfg: Settings):
     print(f"\nWindow {ds.months[0]} to {ds.months[-1]}, carbon model {ds.model_version}, price basis {ds.price_basis}: "
           f"{ds.info['accounts']} accounts, {ds.info['regions']} Regions, {len(ds.features)} services, {ds.info['rows_used']} rows")
     print(f"Emissions without matching spend: {pct(ds.info['kg_without_spend'] / max(ds.info['kg_total'], 1e-12))} of the total")
+    if ds.hour_price:
+        print(f"EC2 instances by normalized instance-hours: {pct(ds.info.get('ec2_spend_in_hours'))} of EC2 spend")
+    elif cfg.ec2_unit == "hours" and any(f.startswith("AmazonEC2") for f in ds.features):
+        print("EC2 instances by list-price dollars: the spend file has no normalized hours (rerun pull)")
     print(f"Holdout WAPE, Other bucket, total LBM: model {pct(cv.get('other_wape_model'))} "
           f"vs baseline {pct(cv.get('other_wape_baseline'))}")
     if "cross_validation_with_prior" in validation:
@@ -2128,12 +2236,14 @@ def print_summary(ds: Dataset, validation: dict, cfg: Settings):
 # Diagnose command
 # ---------------------------------------------------------------------------
 
-DIAGNOSE_SPECS = [  # label, components, cross-bucket copies, multipliers from, Other fitted by, Other's own multipliers
-    ("whole services, Other multipliers", False, False, None, "row", True),
-    ("components, Other multipliers", True, True, None, "row", True),
-    ("same, Other by account", True, True, None, "account", True),
-    ("shared multipliers from EC2 and S3", True, True, None, "account", False),
-    ("shared multipliers from all buckets", True, True, "all", "row", False),
+DIAGNOSE_SPECS = [  # label, components, cross-bucket copies, multipliers from, Other fitted by, Other's own
+    #                  multipliers, EC2 instances by
+    ("whole services, Other multipliers", False, False, "EC2,S3", "row", True, "usd"),
+    ("components, Other multipliers", True, True, "EC2,S3", "row", True, "usd"),
+    ("same, Other by account", True, True, "EC2,S3", "account", True, "usd"),
+    ("shared multipliers from EC2 and S3", True, True, "EC2,S3", "account", False, "usd"),
+    ("shared multipliers, EC2 in dollars", True, True, "all", "row", False, "usd"),
+    ("same, EC2 in normalized hours", True, True, "all", "row", False, "hours"),
 ]
 DIAGNOSE_POWERS = (1.0, 0.5, 0.0)
 
@@ -2190,6 +2300,16 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
             if mix.sum() > 0 and (mix.index != "").any():
                 say(f"   {svc} spend by component: " + ", ".join(
                     f"{c or '?'} {100 * v / mix.sum():.0f}%" for c, v in mix.sort_values(ascending=False).items()))
+    if "normalized_hours" in spend and "component" in sm:
+        hrs = pd.DataFrame({"component": sm["component"], "h": spend["normalized_hours"].fillna(0).astype(float)[sm.index],
+                            "u": spend["normalized_hours_usd"].fillna(0).astype(float)[sm.index]})
+        hrs = hrs[(sm["service"] == "AmazonEC2").to_numpy() & (hrs["h"] > 0).to_numpy()]
+        if len(hrs):
+            hc = hrs.groupby("component", observed=True)[["h", "u"]].sum().sort_values("u", ascending=False)
+            inst = sm[(sm["service"] == "AmazonEC2").to_numpy() & sm["component"].astype(str).str.match(
+                r"compute|accelerated|highmem").to_numpy()]["spend_usd"].sum()
+            say(f"   EC2 instances in normalized hours: {pct(hc['u'].sum() / max(inst, 1e-12)).strip()} of their spend; "
+                "list $ per normalized hour: " + ", ".join(f"{c} {r.u / r.h:.4f}" for c, r in hc.iterrows()))
 
     # 2. The same data fitted several ways
     say("\n2. Fit options (in-sample WAPE of account totals; holdout = Other bucket on held-out accounts)")
@@ -2197,19 +2317,23 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
     results, best, best_comp = [], None, None
     has_components = "component" in sm and (sm["component"] != "").any()
     prepared = {}
-    for label, comp, cross, alpha_from, level, split in DIAGNOSE_SPECS:
+    has_hours = "normalized_hours" in spend and float(spend["normalized_hours"].fillna(0).sum()) > 0
+    for label, comp, cross, alpha_from, level, split, unit in DIAGNOSE_SPECS:
         if comp and not has_components:
             say(f"   {label:<36} skipped: spend.csv has no component column (rerun pull)")
             continue
-        key = (comp, cross, level, split)
+        if unit == "hours" and not has_hours:
+            say(f"   {label:<36} skipped: spend.csv has no normalized hours (rerun pull with --skip-carbon)")
+            continue
+        key = (comp, cross, level, split, unit)
         if key not in prepared:
             prepared.clear()  # one prepared dataset at a time, besides the best one
             prepared[key] = prepare(carbon, spend, replace(cfg, components=comp, cross_bucket=cross, other_level=level,
-                                                           split_alpha=split))
+                                                           split_alpha=split, ec2_unit=unit))
         ds = prepared[key]
         for power in DIAGNOSE_POWERS:
             c = replace(cfg, components=comp, cross_bucket=cross, weight_power=power, bootstrap=0,
-                        alpha_buckets=alpha_from or cfg.alpha_buckets, other_level=level, split_alpha=split)
+                        alpha_buckets=alpha_from, other_level=level, split_alpha=split, ec2_unit=unit)
             w = _weights(ds, c)
             full = np.ones(len(ds.row_spend))
             fits = {g: fit_group(ds, y, w, full, c) for g, y in ds.targets.items()}
@@ -2231,7 +2355,8 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
     flags = [f"--weight-power {power:g}"] + ([f"--alpha-buckets {bc.alpha_buckets}"] if bc.alpha_buckets != Settings().alpha_buckets else []) \
         + ([f"--other-level {bc.other_level}"] if bc.other_level != Settings().other_level else []) \
         + (["--no-cross-bucket"] if bc.components and not bc.cross_bucket else []) + ([] if bc.components else ["--no-components"]) \
-        + ([] if bc.split_alpha == Settings().split_alpha else ["--split-alpha" if bc.split_alpha else "--shared-alpha"])
+        + ([] if bc.split_alpha == Settings().split_alpha else ["--split-alpha" if bc.split_alpha else "--shared-alpha"]) \
+        + ([] if bc.ec2_unit == Settings().ec2_unit else [f"--ec2-unit {bc.ec2_unit}"])
     say(f"\n3. Coefficients, best option{' with components' if best_comp else ''}: {label}, weights {power:.1f} "
         f"(kg per list-price $, at alpha = 1). To fit it: fit {' '.join(flags)}")
     say(f"   {'feature':<36}{'bucket':<11}{'share':>7}{'accts':>7}{'scope2':>9}{'s1+3':>9}{'total':>9}")
@@ -2348,8 +2473,31 @@ def _bucket_attribution(ds: Dataset, fits: dict, cfg: Settings, buckets=("EC2", 
 # Predict command
 # ---------------------------------------------------------------------------
 
+def instance_line(model: dict, region: str, instance: str, hours: float) -> tuple:
+    """An EC2 line given as an instance type and hours a month: (feature, list-price dollars it counts as).
+
+    The hours are normalized (an xlarge hour counts 8) and valued at the model's list price per normalized
+    hour for that feature, in that Region: the same valuation the fit used for your own instances.
+    """
+    mt = re.fullmatch(r"(?P<family>[a-z0-9-]+)\.(?P<size>[a-z0-9-]+)", instance)
+    factor = size_factor(mt["size"]) if mt else None
+    if factor is None or not np.isfinite(hours):
+        raise SystemExit(f"Instance '{instance}': give an instance type with a numbered size (m5.24xlarge rather "
+                         "than m5.metal) and monthly_hours")
+    comp = component_of("AmazonEC2", f"BoxUsage:{instance}")
+    feature = model.get("component_feature", {}).get(f"AmazonEC2:{comp}", f"AmazonEC2:{comp}")
+    hp = model.get("ec2_hour_price") or {}
+    prices = hp.get("features", {}).get(feature)
+    if not prices:
+        raise SystemExit(f"Instance '{instance}': the model has no instance-hours for {feature} (fitted with "
+                         "--ec2-unit usd, or on a pull without them); give monthly_spend_usd for this line instead")
+    price = prices.get(region) or prices["all"] * hp.get("region_index", {}).get(region, 1.0)
+    return feature, hours * factor * price
+
+
 def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
-    """project columns: region, service (AWS product code), monthly_spend_usd (list price)."""
+    """project columns: region, service (AWS product code), monthly_spend_usd (list price). An EC2 line can give
+    instance (m7i.xlarge) and monthly_hours instead of service and spend."""
     feats = {f: i for i, f in enumerate(model["features"])}
     regs = {r: i for i, r in enumerate(model["regions"])}
     low_conf = set(model.get("low_confidence_features", []))
@@ -2366,9 +2514,16 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
     split = any(str(r).endswith(OTHER_REGION_SUFFIX) for r in model["regions"])
 
     for _, line in project.iterrows():
-        region, service = norm_region(line["region"]), str(line["service"]).strip()
-        spend = float(line["monthly_spend_usd"])
+        region, service = norm_region(line["region"]), _text(line.get("service")).strip()
+        instance = _text(line.get("instance")).strip()
+        if instance:
+            hours = float(line.get("monthly_hours", float("nan")))
+            service, spend = instance_line(model, region, instance, hours)
+        else:
+            spend = float(line["monthly_spend_usd"])
         row = {"region": region, "service": service, "monthly_spend_usd": spend}
+        if instance:
+            row["instance"], row["monthly_hours"] = instance, hours
         pooled_names = sorted(set().union(*(gp.get("prior_only_services", {}) for gp in model["groups"].values())))
         regional = {f.split("/", 1)[1]: f for f in [*feats, *pooled_names] if "/" in f and f.split("/", 1)[0] == service}
         named = {r: f for r, f in regional.items() if r != REGIONAL_OTHER}
@@ -2982,7 +3137,7 @@ def main(argv=None):
         sp.add_argument("--weight-power", type=float, default=d.weight_power,
                         help="0 = plain least squares (large rows count most), 1 = every row counts alike")
         sp.add_argument("--alpha-buckets", default=d.alpha_buckets,
-                        help="buckets the Region multipliers are fitted on, e.g. EC2,S3 (default) or all")
+                        help="buckets the Region multipliers are fitted on: all (default), or e.g. EC2,S3")
         sp.add_argument("--no-regional", dest="regional", action="store_false",
                         help="one Bedrock coefficient for every Region, instead of one per Region")
         sp.add_argument("--split-alpha", dest="split_alpha", action="store_true", default=d.split_alpha,
@@ -2995,6 +3150,8 @@ def main(argv=None):
                         help="fit EC2 and S3 as whole services, not by usage component")
         sp.add_argument("--no-cross-bucket", dest="cross_bucket", action="store_false",
                         help="no Other-bucket coefficient for EC2 volumes, snapshots, NAT and transfer")
+        sp.add_argument("--ec2-unit", choices=["hours", "usd"], default=d.ec2_unit,
+                        help="EC2 instances by normalized instance-hours (default) or by list-price dollars")
         sp.add_argument("--folds", type=int, default=d.folds)
         sp.add_argument("--bootstrap", type=int, default=d.bootstrap)
         sp.add_argument("--seed", type=int, default=d.seed)
@@ -3019,7 +3176,7 @@ def main(argv=None):
 
     pr = sub.add_parser("predict", help="estimate a project's monthly emissions")
     pr.add_argument("--model", default="model/model.json", type=Path)
-    pr.add_argument("--project", required=True, type=Path, help="CSV with region, service, monthly_spend_usd")
+    pr.add_argument("--project", required=True, type=Path, help="CSV with region, service, monthly_spend_usd; or region, instance, monthly_hours for EC2")
     pr.add_argument("--out", type=Path, help="write the estimate to this CSV")
 
     pe = sub.add_parser("export", help="write the shareable contribution file")

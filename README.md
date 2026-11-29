@@ -41,6 +41,7 @@ emissions = alpha[Region] × Σ beta[service] × list-price spend[service]
 - **beta** is a service's intensity in kgCO2e per list-price USD; **alpha** is the Region multiplier, one per Region shared by every bucket (spend-weighted mean 1). Both scope groups are fitted separately, by alternating non-negative least squares with a light ridge penalty and a bootstrap over accounts for uncertainty.
 - **Public list prices only.** Cost Explorer usage quantities are valued at public on-demand prices from the AWS Price List API (APIs only, no tables), or a FOCUS export's `ListCost` is used. Discounts, Reserved Instances, Savings Plans and private pricing neither distort the coefficients nor leak through them. Spot is valued at on-demand, and a usage type sold under several operating systems or engines at its lowest price, because licenses carry no carbon.
 - **EC2 and S3 are split by usage component.** EC2: `AmazonEC2:compute` (general purpose), `:compute-graviton`, `:compute-burst`, `:compute-c`, `:compute-r` (memory-optimized), `:compute-storage`, `:accelerated`, `:highmem` (u-, x), `:ebs`, `:snapshot`, `:nat`, `:transfer`, `:other`. S3: `AmazonS3:storage`, `:express`, `:infrequent`, `:instant-archive`, `:archive`, `:deep-archive`, `:requests`, `:transfer`, `:other`. EC2's volumes, snapshots, NAT and transfer also get a coefficient in the Other bucket (`AmazonEC2:ebs@Other`...), since AWS may report them there; `predict` adds up both.
+- **EC2 instances count by normalized instance-hours**, the unit AWS allocates their carbon by: an hour of a large counts 4, an xlarge 8, a 24xlarge 192, from the usage type (`BoxUsage:m7i.xlarge`), whatever the family costs. To keep EC2 coefficients in kg per dollar, comparable with other services and companies, each hour is valued at the average list price per normalized hour of its Region and component: a Region's component keeps its total spend, but accounts running a dearer family no longer read as dirtier. `--ec2-unit usd` fits on dollars instead.
 - **Bedrock gets a coefficient per Region** (`AmazonBedrock/eu-west-1`...), with no multiplier on top. Regions with under 2% of its spend or fewer than 3 accounts share `/other-regions`. Bedrock models billed through AWS Marketplace ("Claude ... (Amazon Bedrock Edition)") are pulled too, as `BedrockMarketplace`.
 - **Small services share a `LONG_TAIL` coefficient**: those under 0.3% of Other spend or in fewer than 10 accounts (`--coverage`, `--min-accounts`); a component under 0.3% of its service joins `:compute` or `:other`. Bedrock services never join the tail.
 - **Pooling.** Each company exports its coefficients on the log scale with standard errors. `combine` fits a random-effects model that aligns each company's scale and overall level and estimates how much services differ between companies. Each company then refits with the pooled values as a prior, leaving its own contribution out.
@@ -55,7 +56,7 @@ One company: several hundred accounts across about 30 Regions, November 2025 to 
 | --- | --- | --- |
 | Other bucket, accounts held out of the fit (5 folds) | 22%, against 85% for a flat ratio per Region | 20% better than the ratio: **met**, 74% better |
 | S3, fitted months | 8% | under 10%: **met** |
-| EC2, fitted months | 21% | under 10%: not yet |
+| EC2, fitted months | 21%, instances valued in dollars | under 10%: not yet |
 
 The Other bucket carries 62% of the carbon for 45% of the spend, at 0.09 kg/$ against 0.04 for EC2 and 0.06 for S3. The path to these figures: from 125% held-out error on whole services to 22%, through EC2 and S3 components, Marketplace-billed Bedrock models in the pull, per-Region Bedrock, and a 0.3% long-tail threshold instead of 1%.
 
@@ -63,7 +64,7 @@ The Other bucket carries 62% of the carbon for 45% of the spend, at 0.09 kg/$ ag
 
 kgCO2e per list-price dollar, Scope 1 to 3, at a Region multiplier of 1; brackets are the 5 to 95% bootstrap interval. They come from the fit with a 1% long-tail threshold, which EC2, S3, Bedrock and the multipliers barely depend on; ranges are given where fits differ. The readings are interpretations, not measurements.
 
-**EC2: carbon follows instance-hours.**
+**EC2: carbon follows instance-hours.** These come from the fit on dollars, before instances were counted in normalized hours.
 
 | Component | kg/$ | Reading |
 | --- | --- | --- |
@@ -113,7 +114,7 @@ Hydro (Canada, Sweden, Brazil, the US Northwest) and nuclear (France) come lowes
 
 ### What is left
 
-EC2's 21% comes from valuing instances in dollars, while AWS allocates normalized instance-hours: price per instance-hour differs between generations and sizes in ways carbon does not. Fitting EC2 on normalized instance-hours, which the saved pull already holds, is the next step. Pooled coefficients from other companies would mostly help the services and Regions this estate rarely uses.
+EC2's 21% came from valuing instances in dollars, while AWS allocates normalized instance-hours: within a component, the price per normalized hour differs between generations and families (m5, m6a, m7i, m7a) in ways carbon need not. The tool now counts instances in normalized hours by default; its result on this estate is not in yet. If hours do not close the gap, what remains is carbon per hour differing between rack types inside a component. Pooled coefficients from other companies would mostly help the services and Regions this estate rarely uses.
 
 ## Results on synthetic data
 
@@ -125,6 +126,8 @@ Ten simulated companies, 40 to 600 accounts each, 12 months, with different Regi
 | Per service line, services the company never used | 51% | 12% |
 | Per service line, all services | 52% | 32% |
 | Holdout error on the company's own Other bucket | 1.9% | 2.7% |
+
+On a separate simulated estate where AWS allocates EC2 by normalized hours, two families of the same component cost $0.024 and $0.048 per hour, and accounts mix them freely, EC2 instances fitted on dollars miss account totals by 15%; fitted on normalized hours, by 0.7%, the noise level.
 
 For the three smallest companies (40 to 73 accounts), the project total goes from 13% to 7% error and the per-line error from 87% to 42%. The remaining per-line error sits in services with very little spend in the simulation (KMS, VPC, SQS, CloudWatch at $30 to $200 a month), whose coefficients neither a company nor the pool can pin down. The pool matters most for services a company rarely runs and for small estates; on a company's existing mix it costs a little accuracy, shown in `validation.json` (`prior_gain`), and `--prior-strength` weakens it.
 
@@ -157,7 +160,7 @@ python aws_carbon_model.py fit --data data --out model
 python aws_carbon_model.py predict --model model/model.json --project examples/project.csv
 ```
 
-`pull` values each account's monthly usage, per Region, service and usage type, at the public on-demand price. The log reports the share of spend at list price (at least 95% is needed to export), the largest usage without a public price (all of it in `data/unpriced.csv`), the EC2 and S3 component mix, and the largest "Other" services. Prices are cached in `~/.cache/aws-carbon-intensity-pool/`. Every Cost Explorer request is saved, compressed, in `data/checkpoint/`: if the session ends, for example on CloudShell's 20 to 30 minute inactivity timeout, run the same command again and it resumes. Once complete, rerunning rebuilds `data/spend.csv.gz` without any AWS request, for example after an update of the script. `--workers` sets how many services are queried in parallel (default 4); `--fresh` starts over; `--no-marketplace` leaves out the Bedrock models billed through AWS Marketplace.
+`pull` values each account's monthly usage, per Region, service and usage type, at the public on-demand price. The log reports the share of spend at list price (at least 95% is needed to export), the largest usage without a public price (all of it in `data/unpriced.csv`), the EC2 and S3 component mix, the share of EC2 instance spend counted in normalized hours with the list price per normalized hour of each component, and the largest "Other" services. Prices are cached in `~/.cache/aws-carbon-intensity-pool/`. Every Cost Explorer request is saved, compressed, in `data/checkpoint/`: if the session ends, for example on CloudShell's 20 to 30 minute inactivity timeout, run the same command again and it resumes. Once complete, rerunning the same command rebuilds `data/spend.csv.gz` from the saved pages, for example after an update of the script; add `--skip-carbon` to keep `carbon.csv` as it is. `--workers` sets how many services are queried in parallel (default 4); `--fresh` starts over; `--no-marketplace` leaves out the Bedrock models billed through AWS Marketplace.
 
 `python aws_carbon_model.py check --data data` compares the saved pull with Cost Explorer's own monthly totals, lists usage billed by other entities such as AWS Marketplace, and with `--accounts 1234 5678` (ids or their last digits) shows those accounts' carbon by bucket next to everything they are billed for.
 
@@ -165,9 +168,9 @@ CloudShell has 2 GiB of memory and 1 GB of storage in your home folder. The pull
 
 To use a FOCUS export instead (Databricks or Athena), add `--source focus --focus-table <table>`, after checking `FOCUS_COLUMNS` at the top of the script against your table.
 
-`fit` prints its acceptance checks: the holdout error against a flat per-Region ratio, an EC2 and S3 calibration check, and the services whose coefficients are too uncertain to rely on. `python aws_carbon_model.py diagnose --data data` compares, in a few minutes and without writing files, five fit options under three weightings: whole services or components, the Other bucket with its own Region multipliers (`--split-alpha`) or sharing them, per Region row or on account-month totals (`--other-level account`). It shows carbon per dollar by bucket, month and Region, the coefficients and multipliers of the best option with the `fit` flags to reproduce it, and, account by account, which spend explains each bucket's carbon. The defaults are the option that did best on the real estate above.
+`fit` prints its acceptance checks: the holdout error against a flat per-Region ratio, an EC2 and S3 calibration check, and the services whose coefficients are too uncertain to rely on. `python aws_carbon_model.py diagnose --data data` compares, in a few minutes and without writing files, six fit options under three weightings: whole services or components, the Other bucket with its own Region multipliers (`--split-alpha`) or sharing them, per Region row or on account-month totals (`--other-level account`), EC2 instances in dollars or in normalized hours (`--ec2-unit`). Compare the EC2 column of the last two rows for the effect of normalized hours. It shows carbon per dollar by bucket, month and Region, the coefficients and multipliers of the best option with the `fit` flags to reproduce it, and, account by account, which spend explains each bucket's carbon. The defaults are the option that did best on the real estate above.
 
-In `predict`, a project line names a service (`AmazonEC2`, split by your own component mix) or a component (`AmazonEC2:compute-r`, `AmazonS3:infrequent`); a Bedrock line takes its Region's coefficient. A service with no coefficient of its own takes the long tail's, and the output marks low-confidence lines and gives a 5 to 95% band per line and for the total.
+In `predict`, a project line names a service (`AmazonEC2`, split by your own component mix) or a component (`AmazonEC2:compute-r`, `AmazonS3:infrequent`); a Bedrock line takes its Region's coefficient. An EC2 line can instead give `instance` and `monthly_hours` (`eu-west-3,,m7i.xlarge,730` under `region,service,instance,monthly_hours`): the hours are normalized and valued at your list price per normalized hour for that component and Region, as in the fit, so the estimate does not depend on which generation the project picks. A service with no coefficient of its own takes the long tail's, and the output marks low-confidence lines and gives a 5 to 95% band per line and for the total.
 
 ## Contributing coefficients
 
@@ -181,7 +184,7 @@ See [PROTOCOL.md](PROTOCOL.md). In short: fit on 12 months of list-price data, `
 | `fit` | Fits both scope groups, cross-validates on held-out accounts, bootstraps intervals; `--prior` uses the pool |
 | `diagnose` | Compares fit options on your data quickly, to find why a fit fails |
 | `check` | Compares the saved pull with Cost Explorer's totals, lists Marketplace billing, inspects accounts |
-| `predict` | Monthly kgCO2e for a project CSV (`region, service, monthly_spend_usd`, services as AWS product codes or components) |
+| `predict` | Monthly kgCO2e for a project CSV (`region, service, monthly_spend_usd`, services as AWS product codes or components; or `region, instance, monthly_hours` for EC2) |
 | `export` | Writes the shareable contribution file: coefficients and standard errors only |
 | `validate` | Checks contribution files against the protocol and the JSON schema |
 | `combine` | Pools contribution files into `prior.json`, with a Markdown report and a comparison mode |

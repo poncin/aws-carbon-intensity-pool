@@ -217,8 +217,8 @@ def test_fit_predict_export_with_components(data, tmp_path):
 def test_diagnose_compares_the_options(data):
     carbon, spend = data
     report = m.diagnose(carbon, spend, m.Settings(folds=3))
-    for label, *_ in m.DIAGNOSE_SPECS:
-        assert report.count(label) >= 3
+    for label, *_, unit in m.DIAGNOSE_SPECS:  # this spend file has no normalized hours
+        assert report.count(label) >= 3 if unit == "usd" else f"{label:<36} skipped: spend.csv has no normalized hours" in report
     best = report.split("best option with components: ")[1]
     assert any(best.startswith(label) for label, comp, *_ in m.DIAGNOSE_SPECS if comp)
     assert "(EC2, S3 | Other)" in report or "shared" in best

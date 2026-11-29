@@ -1,6 +1,6 @@
 # AWS carbon estimation model: specification
 
-Updated 2026-11-29. The [README](README.md) has the quick start and the full coefficient tables; [PROTOCOL.md](PROTOCOL.md) has the contribution rules.
+Updated 2026-11-29, with EC2 instances counted in normalized instance-hours. The [README](README.md) has the quick start and the full coefficient tables; [PROTOCOL.md](PROTOCOL.md) has the contribution rules.
 
 ## Purpose
 
@@ -49,7 +49,7 @@ Consequences for the model:
 | AWS mechanism | Model consequence |
 | --- | --- |
 | Grid intensity drives Scope 2, not embodied carbon | Two scope groups, each with its own multipliers and coefficients |
-| EC2 allocated by normalized instance-hours per rack type | EC2 split by instance family; volumes, snapshots and transfer separate |
+| EC2 allocated by normalized instance-hours per rack type | EC2 instances counted in normalized instance-hours and split by instance family; volumes, snapshots and transfer separate |
 | S3 allocated by GB stored | S3 split by storage class; requests and transfer separate |
 | Other services allocated by equivalent revenue | One coefficient per service: carbon proportional to list-price spend |
 | A shared fleet's emissions spread over a small revenue | Coefficients far beyond physics; Bedrock gets one per Region |
@@ -65,7 +65,7 @@ y_{a,r,m,b} = \alpha_r \sum_{s \in S_b \setminus U} \beta_s \, x_{a,r,m,s} \;+\;
 | Symbol | Meaning | Unit |
 | --- | --- | --- |
 | y | Reported emissions for account a, Region r, month m, bucket b | kgCO2e |
-| x | List-price spend on feature s (a service, or a component of EC2 or S3) | USD |
+| x | List-price spend on feature s (a service, or a component of EC2 or S3); for EC2 instances, normalized instance-hours valued at the average list price per normalized hour of the Region and feature | USD |
 | β_s | Intensity of feature s in an average Region (estimated) | kgCO2e per USD |
 | α_r | Region multiplier: grid intensity, data-centre efficiency, Region price level (estimated) | none, spend-weighted mean 1 |
 | S_b | Features feeding bucket b | — |
@@ -84,8 +84,9 @@ Key design choices:
 1. **A pooled regression, not one per account.** All accounts share the same coefficients, which gives thousands of equations per month for a few dozen unknowns.
 2. **Two scope groups, fitted separately**: Scope 2 LBM, and Scope 1 + Scope 3 LBM, each with its own α and β.
 3. **One multiplier per Region for every bucket, fitted on every row.** A separate set of multipliers for the Other bucket (`--split-alpha`), or multipliers fitted on EC2 and S3 rows only, were compared on real data; once Bedrock had a coefficient per Region, the shared set did as well or better and is physically interpretable.
-4. **Bedrock per Region, without multiplier.** On real data its carbon per AWS-billed dollar differed 20-fold between Ireland and Frankfurt, far beyond any grid difference; a single coefficient times a multiplier forced the multipliers of whole Regions out of shape.
-5. **Scale fixed by normalization.** α × β can be rescaled freely, so α is normalized to a spend-weighted mean of 1 over real Regions.
+4. **EC2 instances by normalized instance-hours, valued in dollars.** AWS allocates a rack's EC2 carbon by normalized instance-hours, so two accounts running the same hours on families that cost differently should carry the same carbon. Each instance-hour is normalized by size (large 4, xlarge 8, 24xlarge 192) and valued at the average list price per normalized hour of its Region and feature. Each Region's feature keeps its total spend, so β stays in kg per dollar and α keeps the Region's price level, as for every other bucket; only the split between accounts changes. With pure hours instead, the EC2 rows would need multipliers of their own, since α would no longer carry the price level.
+5. **Bedrock per Region, without multiplier.** On real data its carbon per AWS-billed dollar differed 20-fold between Ireland and Frankfurt, far beyond any grid difference; a single coefficient times a multiplier forced the multipliers of whole Regions out of shape.
+6. **Scale fixed by normalization.** α × β can be rescaled freely, so α is normalized to a spend-weighted mean of 1 over real Regions.
 
 A project's estimate applies the same formula to its forecast spend, summed over both scope groups:
 
@@ -93,7 +94,7 @@ A project's estimate applies the same formula to its forecast spend, summed over
 \hat{E} = \sum_{r} \Big( \alpha_r \sum_{s \notin U} \beta_s \, x_{r,s} + \sum_{s \in U} \beta_{s} \, x_{r,s} \Big)
 ```
 
-A whole service (`AmazonEC2`) is split by the company's own component mix. A Bedrock line takes its Region's coefficient; in a Region without one, the company's Regions' spend-weighted average, with a 5 to 95% band spanning them. A service without a coefficient takes `LONG_TAIL`, or the pooled value when a prior is used.
+A whole service (`AmazonEC2`) is split by the company's own component mix. An EC2 line can give an instance type and hours instead: x = hours × size factor × the list price per normalized hour of its feature in that Region (or the all-Region price times the Region's price index), as in the fit. A Bedrock line takes its Region's coefficient; in a Region without one, the company's Regions' spend-weighted average, with a 5 to 95% band spanning them. A service without a coefficient takes `LONG_TAIL`, or the pooled value when a prior is used.
 
 ## Data preparation rules
 
@@ -105,13 +106,14 @@ Spend must reflect consumption at list price, not what the company pays, or disc
 | Spot usage | Priced at the matching on-demand instance (Fargate Spot at Fargate) |
 | A usage type sold under several products (operating systems, database engines) | Lowest public price: licenses carry no carbon |
 | Tiered prices | First paid tier |
+| EC2 instance usage (BoxUsage, SpotUsage, DedicatedUsage, UnusedBox) | Also in normalized instance-hours: usage quantity × the size's factor (nano 0.25, large 4, xlarge 8, N-xlarge 8N); a bare-metal size counts as the sized instance of the same list price; dedicated-host hours, CPU credits and EBS-optimized fees stay in dollars |
 | Usage without a public price | Billed cost, listed in `data/unpriced.csv`; at least 95% of spend must be at list price |
 | Commitment purchases and fees, credits, tax, refunds | Excluded by record type (only Usage, DiscountedUsage, SavingsPlanCoveredUsage) |
 | Support plans, AWS Countdown | Excluded by service name |
 | AWS Marketplace | Excluded by billing entity, except models run by Bedrock, pulled at billed per-token price |
 | CloudFront | Mapped to the Global Region, where AWS Sustainability reports it |
 
-With a FOCUS export instead, all usage is taken at ListCost, and the same exclusions apply through ChargeCategory and ChargeClass; FOCUS rows carry no usage component yet.
+With a FOCUS export instead, all usage is taken at ListCost, and the same exclusions apply through ChargeCategory and ChargeClass; FOCUS rows carry no usage component or normalized hours yet, so EC2 is fitted on dollars.
 
 Further rules:
 
@@ -156,7 +158,7 @@ The model is worth using only if it predicts unseen accounts' Other emissions cl
 | --- | --- | --- |
 | Other bucket WAPE vs baseline | At least 20% lower | 22% against 85%: 74% lower, **met** |
 | S3 in-sample WAPE | Under 10% | 8%, **met** |
-| EC2 in-sample WAPE | Under 10% | 21%, not met |
+| EC2 in-sample WAPE | Under 10% | 21% with instances in dollars, not met; normalized hours not yet run |
 | Service flagged low confidence | 90% interval wider than the estimate | KMS, GuardDuty, Config and Route 53 among others |
 
 Services flagged low confidence still get a coefficient; project estimates that rely on them carry a warning. A failing check does not block export.
@@ -170,7 +172,7 @@ Services flagged low confidence still get a coefficient; project estimates that 
 One company: several hundred accounts across about 30 Regions, 12 months, carbon model v3.0.1, 99.9% of usage at public list price, the pull reconciled to Cost Explorer to the dollar. The [README](README.md#results-on-a-real-estate) has the coefficient tables with intervals.
 
 - **The Other bucket dominates:** 62% of the carbon for 45% of the spend.
-- **EC2 follows instance-hours.** Storage-optimized (0.088 kg/$) and memory-optimized (0.069) instances carry the most, burstable (0.016) the least; EBS, snapshots and transfer are near zero.
+- **EC2 follows instance-hours** (from the fit on dollars). Storage-optimized (0.088 kg/$) and memory-optimized (0.069) instances carry the most, burstable (0.016) the least; EBS, snapshots and transfer are near zero.
 - **S3 follows gigabytes.** Per dollar, infrequent access (0.17) and Glacier Instant Retrieval (0.32) look several times dirtier than standard (0.060); per GB-month, all three are 1.3 to 2.1 g CO2e. Requests and transfer carry nothing.
 - **Other services follow infrastructure per dollar of revenue:** Redshift, Fargate, EFS, OpenSearch and VPC high; WAF, CloudWatch and ELB near zero.
 - **Bedrock is an allocation effect.** AWS-billed Bedrock carries 32.6 kg/$ in Ireland and 1.5 in Frankfurt; Marketplace-billed models carry none. 32 kg would take about 100 kWh of electricity, while a dollar of GPU time buys well under one kWh. The figures fit AWS spreading each Region's Bedrock fleet emissions, Marketplace-billed inference included, over that Region's AWS-billed Bedrock revenue. It is a third of the estate's Other carbon on a fraction of a percent of its spend, and likely why Other's carbon per dollar rose from about 0.07 to 0.10–0.17 during 2026.
@@ -183,12 +185,13 @@ The path from a 125% held-out error on whole services to 22%: EC2 and S3 compone
 The model reproduces AWS's allocation, so it is reliable for workloads that resemble the training estate and weak for those that do not.
 
 - **It emulates an allocation, not physics.** The coefficients learn AWS's allocation, artifacts included; Bedrock's is the largest found so far, and AWS may change it.
-- **EC2 is valued in dollars, allocated in instance-hours.** Price per normalized instance-hour differs between generations and sizes in ways carbon does not, which leaves EC2 at 21%.
+- **EC2 per normalized hour still differs between rack types.** Counting instances in normalized hours removes price differences between families of the same component, but not real carbon differences between their racks (memory per vCPU, one physical core per vCPU on m7a, local disks). In a component mixing such families, accounts with more of the heavier ones stay underestimated. On dollars, the real estate's EC2 error was 21%.
 - **Bedrock in a Region without its own coefficient cannot be predicted.** The estimate spans the company's Regions, from about 1.5 to about 33 kg/$ on the real estate.
 - **Sparse services are poorly constrained.** A service few accounts use, or with little spend, gets a wide interval, and a project dominated by such services gets a wide estimate. In simulation, services of $30 to $200 a month stay off by a factor of 1.5 to 4, with or without the pool.
 - **Co-occurring services share credit.** Services that always appear together can trade intensity; their combined estimate is stable even when the split is not.
 - **Regions with only landing-zone services** get multipliers driven by a few security and governance services, not reliable for projects there.
 - **Time.** Carbon per dollar drifts as AWS's fleets and allocations change; refit monthly, or on recent months (`--months 6`).
+- **Instances without a numbered size,** a bare-metal type with no priced sibling in the pull or dedicated hosts, stay valued in dollars.
 - **Marketplace-billed models are valued at billed price,** taken as their public per-token price; a private offer would distort it.
 - **Methodology restatements.** A new AWS carbon model version can shift coefficients; the model is refitted on the new version rather than mixed across versions.
 - **A small pool estimates spreads roughly.** With ten companies, how much a service differs between companies is known only approximately.
@@ -215,9 +218,9 @@ flowchart LR
 | --- | --- |
 | `pull` | Carbon from the AWS Sustainability API, and Cost Explorer usage valued at public prices (or FOCUS), from the payer account; checkpointed and resumable |
 | `fit` | Fits both scope groups with holdout and bootstrap; `--prior` and `--self` use the pool |
-| `diagnose` | Compares fit options and shows which spend explains each bucket's carbon |
+| `diagnose` | Compares fit options, including EC2 in dollars or normalized hours, and shows which spend explains each bucket's carbon |
 | `check` | Reconciles the pull with Cost Explorer, lists Marketplace billing, inspects accounts |
-| `predict` | kgCO2e per month for a project file of Region, service or component, and list-price spend |
+| `predict` | kgCO2e per month for a project file of Region, service or component, and list-price spend; or, for EC2, instance type and hours |
 | `export` | The shareable file: coefficients and standard errors, no spend |
 | `validate` | Checks a contribution against the protocol and the schema |
 | `combine` | Pools contributions into `prior.json` and a readable report |
@@ -236,11 +239,13 @@ flowchart LR
 | Per service line, all services | 52% | 32% |
 | Holdout error on the company's own Other bucket | 1.9% | 2.7% |
 
-For the three smallest companies, the project total goes from 13% to 7% error. The AWS calls are tested against the AWS SDK's request and response definitions and have run on a real organization.
+For the three smallest companies, the project total goes from 13% to 7% error.
+
+On a simulated estate where EC2 carbon follows normalized hours and two families of the same component cost $0.024 and $0.048 per hour, EC2 account totals are off by 15% when instances are fitted on dollars and by 0.7%, the noise level, on normalized hours; a project's m7i.xlarge in Paris is predicted at 1.37 kg a month against 1.40. The AWS calls are tested against the AWS SDK's request and response definitions and have run on a real organization.
 
 ## Roadmap
 
-1. **EC2 on normalized instance-hours.** Measure EC2 instances in normalized instance-hours, derived from the usage quantities already in the saved pull, to bring EC2 under 10%.
+1. **EC2 on normalized instance-hours: built, to be run on the real estate.** Rebuild the spend file from the saved pull and compare both units with `diagnose`. If EC2 stays above 10%, split the components further by family generation.
 2. **Bedrock with AWS.** Ask AWS to confirm how Bedrock emissions are allocated between Regions and between AWS- and Marketplace-billed usage.
 3. **First contribution.** Export the first company's coefficients once publication is approved.
 4. **Recruit contributors.** Invite companies with large AWS estates to fit on their own data and open pull requests; around ten makes the pool pay off on rare services.
