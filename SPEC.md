@@ -1,0 +1,259 @@
+# AWS carbon estimation model: specification
+
+Updated 2026-11-29. The [README](README.md) has the quick start and the full coefficient tables; [PROTOCOL.md](PROTOCOL.md) has the contribution rules.
+
+## Purpose
+
+Estimate the carbon footprint of a new AWS project from its forecast spend per service and Region, before it runs.
+
+AWS Sustainability reports emissions per account, Region and month, but breaks out only EC2, S3 and CloudFront. Every other service is grouped as "Other", so a project built on managed services (RDS, Redshift, EKS, SageMaker, Bedrock) cannot be assessed upfront.
+
+The model learns, from a company's own estate, an emission coefficient per service and a multiplier per Region, in kgCO2e per dollar of list-price consumption. A project's estimate is its forecast spend multiplied by those coefficients. Companies can pool their coefficients, never their spend, to cover the services each of them rarely uses.
+
+- **In scope:** AWS only, monthly granularity, location-based method (LBM), service level, with EC2 and S3 split by usage component.
+- **Out of scope for now:** market-based reporting (same pipeline, different target column), other hyperscalers, individual resources.
+
+The model emulates AWS's own allocation method. Its output predicts what AWS Sustainability will report for the project, not physical emissions.
+
+## Data sources
+
+Two datasets are joined on account × Region × month: carbon from AWS Sustainability is the target, and spend at public list price is the input. A pooled prior from other companies is optional.
+
+| Dataset | Role | Grain | Access |
+| --- | --- | --- | --- |
+| AWS Sustainability | Target: emissions in MTCO2e, Scope 1, Scope 2 LBM, Scope 3 LBM | account × Region × month × {EC2, S3, CloudFront, Other} | [GetEstimatedCarbonEmissions](https://docs.aws.amazon.com/sustainability/latest/APIReference/API_GetEstimatedCarbonEmissions.html) |
+| Cost Explorer + Price List (default) | Input: usage quantities valued at public on-demand prices | account × Region × month × service × usage type | GetCostAndUsage and the [Price List API](https://docs.aws.amazon.com/aws-cost-management/latest/APIReference/API_pricing_GetProducts.html); no export or table |
+| AWS Marketplace models run by Bedrock | Input: "Claude ... (Amazon Bedrock Edition)" and similar, at their billed per-token price | account × Region × month × model | GetCostAndUsage, billing entity AWS Marketplace |
+| FOCUS 1.2 export (optional) | Input: ListCost per service | account × Region × month × service | [FOCUS 1.2 with AWS columns](https://docs.aws.amazon.com/cur/latest/userguide/table-dictionary-focus-1-2-aws.html), in Databricks or Athena |
+| Pooled coefficients (optional) | Prior: other companies' coefficients, no spend | service and Region | `pooled/<version>/prior.json` in this repository |
+
+- **Service granularity is the gap.** AWS breaks out only EC2, S3 and CloudFront; all other services are reported as Other ([key concepts](https://docs.aws.amazon.com/sustainability/latest/userguide/key-concepts.html)). The API reports them under the names AmazonEC2, AmazonS3, AmazonCloudFront and Other.
+- **Latency.** AWS publishes each month's carbon by the 21st of the following month.
+- **Public list prices only.** Cost Explorer reports what the company pays, so its usage quantities are valued at public on-demand prices instead. This removes EDP, Reserved Instance, Savings Plan, Spot and private-pricing effects and makes coefficients comparable between companies. At least 95% of spend must find a public price to export a contribution. With FOCUS, ListUnitPrice can be missing for some offerings ([conformance gaps](https://docs.aws.amazon.com/cur/latest/userguide/table-dictionary-focus-1-2-aws-conformance.html)); `pull` reports the share left out.
+- **Marketplace-billed Bedrock models.** Claude, OpenAI and other models sold "(Amazon Bedrock Edition)" are billed by the AWS Marketplace entity, outside the AWS-billed pull, while Bedrock runs them. They are pulled separately so the fit can decide whether their carbon lands in the account (on real data it does not).
+- **Global services.** CloudFront, Route 53 and other global services are reported under a Global Region, whose multiplier is fixed at 1.
+- **Restatements.** AWS recalculates history when it changes methodology. Every carbon row keeps its model version, and a training run uses one version only.
+- **Access.** Everything is read through APIs from the AWS Organizations management account, so it covers all member accounts. `check` reconciles the saved pull with Cost Explorer's own monthly totals.
+
+## How AWS allocates carbon
+
+The model's structure follows AWS's methodology ([section 4](https://sustainability.aboutamazon.com/aws-customer-carbon-footprint-methodology.pdf)):
+
+- **Scope 1** is fuel burned on site and refrigerant leaks; **Scope 2 LBM** is the electricity drawn, times the average carbon intensity of the local grid; **Scope 3** is the embodied emissions of servers, network gear and buildings, amortized over their service life (6 years for server racks), plus upstream fuel and energy. Scope 2 follows the grid; embodied carbon does not.
+- **Cluster to racks**, by each rack type's planned power draw. Shared network equipment and idle capacity are included, so they spread over the racks.
+- **Racks to services**, by each service's usage unit: normalized instance-hours for EC2, GB stored for S3.
+- **Services to accounts**: by usage for services with racks of their own; by equivalent revenue (usage-based revenue without discounts) for services built on others. Residuals are spread pro rata.
+
+Consequences for the model:
+
+| AWS mechanism | Model consequence |
+| --- | --- |
+| Grid intensity drives Scope 2, not embodied carbon | Two scope groups, each with its own multipliers and coefficients |
+| EC2 allocated by normalized instance-hours per rack type | EC2 split by instance family; volumes, snapshots and transfer separate |
+| S3 allocated by GB stored | S3 split by storage class; requests and transfer separate |
+| Other services allocated by equivalent revenue | One coefficient per service: carbon proportional to list-price spend |
+| A shared fleet's emissions spread over a small revenue | Coefficients far beyond physics; Bedrock gets one per Region |
+
+## Model formulation
+
+Each observation is one account, Region, month and carbon bucket:
+
+```math
+y_{a,r,m,b} = \alpha_r \sum_{s \in S_b \setminus U} \beta_s \, x_{a,r,m,s} \;+\; \sum_{s \in S_b \cap U} \beta_s \, x_{a,r,m,s} \;+\; \varepsilon_{a,r,m,b}
+```
+
+| Symbol | Meaning | Unit |
+| --- | --- | --- |
+| y | Reported emissions for account a, Region r, month m, bucket b | kgCO2e |
+| x | List-price spend on feature s (a service, or a component of EC2 or S3) | USD |
+| β_s | Intensity of feature s in an average Region (estimated) | kgCO2e per USD |
+| α_r | Region multiplier: grid intensity, data-centre efficiency, Region price level (estimated) | none, spend-weighted mean 1 |
+| S_b | Features feeding bucket b | — |
+| U | Features without a Region multiplier: global services, and Bedrock, which has a coefficient per Region instead | — |
+
+Features:
+
+- **EC2** (bucket EC2): `AmazonEC2:compute` (general purpose), `:compute-graviton`, `:compute-burst` (t), `:compute-c`, `:compute-r` (r, z), `:compute-storage` (i, d, h), `:accelerated` (GPU and other accelerators), `:highmem` (u-, x), `:ebs`, `:snapshot`, `:nat`, `:transfer`, `:other`, from the usage type.
+- **S3** (bucket S3): `AmazonS3:storage`, `:express`, `:infrequent`, `:instant-archive`, `:archive`, `:deep-archive`, `:requests`, `:transfer`, `:other`.
+- **EC2 extras in Other**: `AmazonEC2:ebs@Other`, `:snapshot@Other`, `:nat@Other`, `:transfer@Other`, `:other@Other` repeat those components' spend in the Other bucket, since AWS may report their carbon there. A project's EBS line counts both.
+- **Bedrock** (bucket Other): `AmazonBedrock/<Region>`, `AmazonBedrockAgentCore/<Region>`, `BedrockMarketplace/<Region>`, for Regions with at least 2% of the service's spend in 3 accounts or more; the rest share `/other-regions`.
+- **Other services**: one feature each above 0.3% of Other spend and in at least 10 accounts; the rest share `LONG_TAIL`.
+
+Key design choices:
+
+1. **A pooled regression, not one per account.** All accounts share the same coefficients, which gives thousands of equations per month for a few dozen unknowns.
+2. **Two scope groups, fitted separately**: Scope 2 LBM, and Scope 1 + Scope 3 LBM, each with its own α and β.
+3. **One multiplier per Region for every bucket, fitted on every row.** A separate set of multipliers for the Other bucket (`--split-alpha`), or multipliers fitted on EC2 and S3 rows only, were compared on real data; once Bedrock had a coefficient per Region, the shared set did as well or better and is physically interpretable.
+4. **Bedrock per Region, without multiplier.** On real data its carbon per AWS-billed dollar differed 20-fold between Ireland and Frankfurt, far beyond any grid difference; a single coefficient times a multiplier forced the multipliers of whole Regions out of shape.
+5. **Scale fixed by normalization.** α × β can be rescaled freely, so α is normalized to a spend-weighted mean of 1 over real Regions.
+
+A project's estimate applies the same formula to its forecast spend, summed over both scope groups:
+
+```math
+\hat{E} = \sum_{r} \Big( \alpha_r \sum_{s \notin U} \beta_s \, x_{r,s} + \sum_{s \in U} \beta_{s} \, x_{r,s} \Big)
+```
+
+A whole service (`AmazonEC2`) is split by the company's own component mix. A Bedrock line takes its Region's coefficient; in a Region without one, the company's Regions' spend-weighted average, with a 5 to 95% band spanning them. A service without a coefficient takes `LONG_TAIL`, or the pooled value when a prior is used.
+
+## Data preparation rules
+
+Spend must reflect consumption at list price, not what the company pays, or discounts will be mistaken for low carbon intensity.
+
+| Charge | Rule (Cost Explorer + Price List) |
+| --- | --- |
+| All usage, whatever covers it: on-demand, Savings Plan, Reserved Instance | Usage quantity × public on-demand price of its usage type |
+| Spot usage | Priced at the matching on-demand instance (Fargate Spot at Fargate) |
+| A usage type sold under several products (operating systems, database engines) | Lowest public price: licenses carry no carbon |
+| Tiered prices | First paid tier |
+| Usage without a public price | Billed cost, listed in `data/unpriced.csv`; at least 95% of spend must be at list price |
+| Commitment purchases and fees, credits, tax, refunds | Excluded by record type (only Usage, DiscountedUsage, SavingsPlanCoveredUsage) |
+| Support plans, AWS Countdown | Excluded by service name |
+| AWS Marketplace | Excluded by billing entity, except models run by Bedrock, pulled at billed per-token price |
+| CloudFront | Mapped to the Global Region, where AWS Sustainability reports it |
+
+With a FOCUS export instead, all usage is taken at ListCost, and the same exclusions apply through ChargeCategory and ChargeClass; FOCUS rows carry no usage component yet.
+
+Further rules:
+
+- **Components.** A component under 0.3% of its service's spend, or in fewer than 10 accounts, joins `:compute` (instance families) or `:other`.
+- **Long tail.** Other services under 0.3% of the bucket's spend or in fewer than 10 accounts share `LONG_TAIL`. With a pooled prior, services the pool covers keep their own coefficient. Bedrock services never join the tail.
+- **Noise floor.** Account × Region × month rows under $10 of spend are dropped, with their carbon. Rows with emissions but no matching spend are dropped and counted in the run log.
+- **Units.** Emissions converted from MTCO2e to kgCO2e; spend in USD at list price.
+- **Known residual bias.** Pricing each usage type at its lowest public price removes most license effects. Where a license has a usage type of its own, it still inflates spend without adding carbon.
+
+## Estimation method
+
+The coefficients are fitted by alternating non-negative least squares, separately for each scope group, over a 12-month window of one carbon model version.
+
+1. **Initialize α_r** from the observed EC2 intensity of each Region (EC2 emissions ÷ EC2 spend), normalized to a mean of 1.
+2. **Fit β with α fixed.** Non-negative least squares on all buckets stacked together, with a light ridge penalty scaled to each feature's own information, pulling each β towards the pooled intensity. Features without multiplier enter unscaled.
+3. **Fit α with β fixed.** One closed-form update per Region, shrunk lightly towards its EC2-based starting value so that Regions with little data stay stable.
+4. **Normalize and repeat** steps 2 and 3 until the coefficients move by less than 0.0001%, or 100 iterations.
+
+The fit works on sufficient statistics per Region (one cross-product matrix per Region), computed once per fit, so 50 bootstrap draws on several hundred thousand rows run in minutes within CloudShell's 2 GiB.
+
+**Weights.** Each row is weighted by 1 / (spend + median spend)^p, p = 1 by default (`--weight-power`): every row counts alike, which pins down small services better. On real data, p = 0.5 was a point better on held-out accounts.
+
+**Uncertainty.** Each coefficient gets a 90% interval from a bootstrap that resamples whole accounts, 50 times by default. A coefficient whose interval is wider than its value is flagged low confidence.
+
+**With the pool.** Each company shares its coefficients on the log scale with their standard errors, never its spend. The pool is a random-effects model that aligns each company's scale and overall level and estimates how much each service differs between companies, by the method of moments, floored at 5% for services and 2% for Regions, and blended with the spread pooled over all services. Refitting with the pool changes only the shrinkage targets:
+
+- **What gets pulled.** Each service and Region the pool covers is pulled towards the pooled value, aligned to the company, instead of towards the average.
+- **How hard.** The pull grows with the pool's precision and shrinks with the company's own: a service measured to ±2% barely moves; one measured to ±50% takes mostly the pooled value. `--prior-strength` scales it.
+- **Unused services.** Services the company has never used get the pooled coefficient directly.
+- **No double counting.** The company's own contribution is left out of the pool it uses (`--self`).
+
+## Validation and acceptance
+
+The model is worth using only if it predicts unseen accounts' Other emissions clearly better than a flat ratio per Region.
+
+- **Holdout by account.** Accounts are split into 5 folds. Each fold is predicted by a model trained on the other four, so no account is ever scored on its own data.
+- **Metric.** Weighted absolute percentage error (WAPE) per account on the Other bucket, totalled over the window: sum of absolute errors ÷ sum of actual emissions.
+- **Baseline.** Other emissions ÷ Other spend per Region, computed on the same training folds.
+- **Calibration check.** EC2 and S3 are reported directly, so their in-sample fit tests the Region multipliers, the components and the price cleaning.
+
+| Criterion | Threshold | Real estate, 12 months |
+| --- | --- | --- |
+| Other bucket WAPE vs baseline | At least 20% lower | 22% against 85%: 74% lower, **met** |
+| S3 in-sample WAPE | Under 10% | 8%, **met** |
+| EC2 in-sample WAPE | Under 10% | 21%, not met |
+| Service flagged low confidence | 90% interval wider than the estimate | KMS, GuardDuty, Config and Route 53 among others |
+
+Services flagged low confidence still get a coefficient; project estimates that rely on them carry a warning. A failing check does not block export.
+
+**Pool check.** A company fitting with the pool gets its holdout error with and without it (`prior_gain` in `validation.json`), using pooled values computed without its own contribution.
+
+**Tools.** `diagnose` compares fit options on the company's data in a few minutes and shows which spend explains each bucket's carbon, account by account. `check` compares the saved pull with Cost Explorer's totals, lists Marketplace billing, and shows chosen accounts' carbon next to everything they are billed for.
+
+## Findings on a real estate
+
+One company: several hundred accounts across about 30 Regions, 12 months, carbon model v3.0.1, 99.9% of usage at public list price, the pull reconciled to Cost Explorer to the dollar. The [README](README.md#results-on-a-real-estate) has the coefficient tables with intervals.
+
+- **The Other bucket dominates:** 62% of the carbon for 45% of the spend.
+- **EC2 follows instance-hours.** Storage-optimized (0.088 kg/$) and memory-optimized (0.069) instances carry the most, burstable (0.016) the least; EBS, snapshots and transfer are near zero.
+- **S3 follows gigabytes.** Per dollar, infrequent access (0.17) and Glacier Instant Retrieval (0.32) look several times dirtier than standard (0.060); per GB-month, all three are 1.3 to 2.1 g CO2e. Requests and transfer carry nothing.
+- **Other services follow infrastructure per dollar of revenue:** Redshift, Fargate, EFS, OpenSearch and VPC high; WAF, CloudWatch and ELB near zero.
+- **Bedrock is an allocation effect.** AWS-billed Bedrock carries 32.6 kg/$ in Ireland and 1.5 in Frankfurt; Marketplace-billed models carry none. 32 kg would take about 100 kWh of electricity, while a dollar of GPU time buys well under one kWh. The figures fit AWS spreading each Region's Bedrock fleet emissions, Marketplace-billed inference included, over that Region's AWS-billed Bedrock revenue. It is a third of the estate's Other carbon on a fraction of a percent of its spend, and likely why Other's carbon per dollar rose from about 0.07 to 0.10–0.17 during 2026.
+- **Region multipliers follow the grid.** Scope 2: Canada 0.01, Stockholm 0.02, São Paulo 0.15, Oregon 0.32, Paris 0.43, Ireland and Frankfurt about 1, Sydney 1.9, Mumbai 2.9, Cape Town 3.4. Scope 1 + 3 stays near 1 where real workloads run. N. Virginia (low on both scopes), Bahrain (about 19) and Regions running only landing-zone services are exceptions.
+
+The path from a 125% held-out error on whole services to 22%: EC2 and S3 components, Bedrock kept out of the long tail, Marketplace-billed models in the pull, Bedrock per Region, and a 0.3% long-tail threshold instead of 1%. Fitting the Other bucket on account-month totals, and separate multipliers for Other, were tried and dropped.
+
+## Limitations
+
+The model reproduces AWS's allocation, so it is reliable for workloads that resemble the training estate and weak for those that do not.
+
+- **It emulates an allocation, not physics.** The coefficients learn AWS's allocation, artifacts included; Bedrock's is the largest found so far, and AWS may change it.
+- **EC2 is valued in dollars, allocated in instance-hours.** Price per normalized instance-hour differs between generations and sizes in ways carbon does not, which leaves EC2 at 21%.
+- **Bedrock in a Region without its own coefficient cannot be predicted.** The estimate spans the company's Regions, from about 1.5 to about 33 kg/$ on the real estate.
+- **Sparse services are poorly constrained.** A service few accounts use, or with little spend, gets a wide interval, and a project dominated by such services gets a wide estimate. In simulation, services of $30 to $200 a month stay off by a factor of 1.5 to 4, with or without the pool.
+- **Co-occurring services share credit.** Services that always appear together can trade intensity; their combined estimate is stable even when the split is not.
+- **Regions with only landing-zone services** get multipliers driven by a few security and governance services, not reliable for projects there.
+- **Time.** Carbon per dollar drifts as AWS's fleets and allocations change; refit monthly, or on recent months (`--months 6`).
+- **Marketplace-billed models are valued at billed price,** taken as their public per-token price; a private offer would distort it.
+- **Methodology restatements.** A new AWS carbon model version can shift coefficients; the model is refitted on the new version rather than mixed across versions.
+- **A small pool estimates spreads roughly.** With ten companies, how much a service differs between companies is known only approximately.
+
+## Implementation
+
+The tool and its protocol live in this repository: one Python file, a contribution schema, tests on simulated companies and stubbed AWS responses, and an automated check on contributions.
+
+```mermaid
+flowchart LR
+  S[AWS Sustainability API<br/>carbon per account, Region, month, bucket] -->|pull| C[(carbon.csv)]
+  CE[Cost Explorer usage<br/>valued with the Price List API] -->|pull| P[(spend.csv.gz)]
+  MP[AWS Marketplace<br/>models run by Bedrock] -->|pull| P
+  C --> F[fit]
+  P --> F
+  PR[(pooled prior.json<br/>optional)] --> F
+  F --> M[(model.json)]
+  M -->|predict| E[project estimate<br/>kgCO2e per month, 5 to 95% band]
+  M -->|export| X[(contribution file<br/>coefficients only)]
+  X -->|pull request, combine| PR
+```
+
+| Command | What it does |
+| --- | --- |
+| `pull` | Carbon from the AWS Sustainability API, and Cost Explorer usage valued at public prices (or FOCUS), from the payer account; checkpointed and resumable |
+| `fit` | Fits both scope groups with holdout and bootstrap; `--prior` and `--self` use the pool |
+| `diagnose` | Compares fit options and shows which spend explains each bucket's carbon |
+| `check` | Reconciles the pull with Cost Explorer, lists Marketplace billing, inspects accounts |
+| `predict` | kgCO2e per month for a project file of Region, service or component, and list-price spend |
+| `export` | The shareable file: coefficients and standard errors, no spend |
+| `validate` | Checks a contribution against the protocol and the schema |
+| `combine` | Pools contributions into `prior.json` and a readable report |
+| `simulate` | Synthetic companies with known coefficients, for testing |
+
+**Running in CloudShell.** CloudShell gives 2 GiB of memory, 1 GB of home storage and a 20 to 30 minute inactivity timeout ([specifications](https://docs.aws.amazon.com/cloudshell/latest/userguide/vm-specs.html)). `pull` saves every Cost Explorer page, compressed, and resumes after a timeout; once complete, it rebuilds the spend file without any AWS request. The spend file is streamed to disk and read as categories, and the fit drops rows by zero weight rather than copying the matrix.
+
+**How contributions flow.** A company opens a pull request adding `contributions/<carbon model version>/<id>.json`. The check validates it with the target branch's validator and reports how much it moves each pooled value. On merge, `pooled/<version>/prior.json` and a report are rebuilt.
+
+**Test results on synthetic data** (ten companies of 40 to 600 accounts, 12 months, different Region and service mixes, a 10% company-specific spread per service; a project spending $1,000 a month on every pooled service):
+
+| Mean over the ten companies | Own data only | With the pool |
+| --- | --- | --- |
+| Project total, error | 10% | 4% |
+| Per service line, services the company never used | 51% | 12% |
+| Per service line, all services | 52% | 32% |
+| Holdout error on the company's own Other bucket | 1.9% | 2.7% |
+
+For the three smallest companies, the project total goes from 13% to 7% error. The AWS calls are tested against the AWS SDK's request and response definitions and have run on a real organization.
+
+## Roadmap
+
+1. **EC2 on normalized instance-hours.** Measure EC2 instances in normalized instance-hours, derived from the usage quantities already in the saved pull, to bring EC2 under 10%.
+2. **Bedrock with AWS.** Ask AWS to confirm how Bedrock emissions are allocated between Regions and between AWS- and Marketplace-billed usage.
+3. **First contribution.** Export the first company's coefficients once publication is approved.
+4. **Recruit contributors.** Invite companies with large AWS estates to fit on their own data and open pull requests; around ten makes the pool pay off on rare services.
+5. **Operate.** Refit monthly after each carbon refresh, start a new folder when AWS publishes a new carbon model version, and add the estimate to the project intake template.
+
+## Sources
+
+- [GetEstimatedCarbonEmissions, AWS Sustainability API reference](https://docs.aws.amazon.com/sustainability/latest/APIReference/API_GetEstimatedCarbonEmissions.html)
+- [AWS Sustainability key concepts](https://docs.aws.amazon.com/sustainability/latest/userguide/key-concepts.html)
+- [AWS customer carbon footprint methodology](https://sustainability.aboutamazon.com/aws-customer-carbon-footprint-methodology.pdf)
+- [Updated carbon methodology for the Customer Carbon Footprint Tool](https://aws.amazon.com/blogs/aws-cloud-financial-management/updated-carbon-methodology-for-the-aws-customer-carbon-footprint-tool)
+- [AWS Data Exports carbon emissions table](https://docs.aws.amazon.com/cur/latest/userguide/table-dictionary-carbon-emissions.html)
+- [FOCUS 1.2 with AWS columns](https://docs.aws.amazon.com/cur/latest/userguide/table-dictionary-focus-1-2-aws.html) and its [conformance gaps](https://docs.aws.amazon.com/cur/latest/userguide/table-dictionary-focus-1-2-aws-conformance.html)
+- [AWS Price List API: GetProducts](https://docs.aws.amazon.com/aws-cost-management/latest/APIReference/API_pricing_GetProducts.html)
+- [AWS CloudShell compute environment](https://docs.aws.amazon.com/cloudshell/latest/userguide/vm-specs.html)
+- [Classmethod: billing classification of Bedrock models in Cost Explorer](https://dev.classmethod.jp/en/articles/bedrock-grok-4-6-cost-explorer-credit/)

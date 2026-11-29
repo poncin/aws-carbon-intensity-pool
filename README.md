@@ -4,6 +4,8 @@ Predict the carbon footprint of a new AWS project from its forecast spend per se
 
 AWS Sustainability reports emissions per account, Region and month, but breaks out only EC2, S3 and CloudFront; every other service is reported as "Other". This project learns, from a company's own estate, an emission intensity per service (kgCO2e per dollar of public list price) and a multiplier per Region. Companies then share those coefficients, never their spend, to fill each other's gaps on services they rarely use.
 
+The full specification (data sources, preparation rules, estimation, acceptance criteria, limitations) is in [SPEC.md](SPEC.md).
+
 > Not affiliated with or endorsed by Amazon Web Services. The model reproduces AWS's own allocation method from the outside: use it to estimate what AWS Sustainability will report for a project, not for official GHG reporting.
 
 ## What AWS reports, physically
@@ -189,6 +191,8 @@ See [PROTOCOL.md](PROTOCOL.md). In short: fit on 12 months of list-price data, `
 
 ```
 aws_carbon_model.py               the whole tool, one file
+SPEC.md                           model specification
+PROTOCOL.md                       contribution rules
 schema/contribution.schema.json   contribution file schema
 contributions/<version>/<id>.json one file per contributor and AWS carbon model version
 pooled/<version>/                 prior.json and report.md, rebuilt on every merge
