@@ -29,7 +29,7 @@ BETA = {  # (service, component): (kg per $, bucket the carbon is reported in)
 }
 
 
-def make_data(n_accounts=300, n_months=6, seed=3):
+def make_data(n_accounts=300, n_months=6, seed=3, reported_in=None):
     rng = np.random.default_rng(seed)
     months = [str(p) for p in pd.period_range("2026-01", periods=n_months, freq="M")]
     rows = []
@@ -59,7 +59,8 @@ def make_data(n_accounts=300, n_months=6, seed=3):
     spend = pd.DataFrame(rows, columns=["month", "account_id", "region", "service", "component", "spend_usd"])
     spend["bucket"] = spend["service"].map(m.bucket_of)
     spend["price_basis"] = "list"
-    beta = spend.apply(lambda r: BETA[(r["service"], r["component"])], axis=1)
+    where = {k: (b, (reported_in or {}).get(k[0], c)) for k, (b, c) in BETA.items()}
+    beta = spend.apply(lambda r: where[(r["service"], r["component"])], axis=1)
     spend["kg_per_usd"], spend["carbon_bucket"] = [b for b, _ in beta], [c for _, c in beta]
     alpha2 = spend["region"].map(lambda r: ALPHA.get(r, (0.5, 1.0))[0])
     spend["s2"] = spend["spend_usd"] * spend["kg_per_usd"] * 0.6 * alpha2
@@ -197,7 +198,7 @@ def test_diagnose_compares_the_options(data):
     report = m.diagnose(carbon, spend, m.Settings(folds=3))
     for label, _, _ in m.DIAGNOSE_SPECS:
         assert report.count(label) >= 3
-    assert "best option: components + EC2 extras in Other" in report
+    assert "best option with components: components + EC2 extras in Other" in report
     assert "AmazonEC2 spend by component" in report and "AmazonEC2:ebs@Other" in report
 
 
@@ -219,3 +220,14 @@ def test_csvs_with_long_empty_stretches_load_as_categories(tmp_path):
     carbon, loaded = m.load_csvs(tmp_path)
     assert isinstance(loaded["component"].dtype, pd.CategoricalDtype) and len(loaded) == rows
     assert loaded["account_id"].iat[0] == "000000000001" and set(loaded["component"].dropna()) == {"compute"}
+
+
+def test_diagnose_finds_a_service_reported_under_another_bucket():
+    logging.disable(logging.WARNING)
+    carbon, spend = make_data(reported_in={"AmazonRDS": "EC2"})  # RDS carbon shown as EC2
+    report = m.diagnose(carbon, spend, m.Settings(folds=3)).split("\n4. ")[1]
+    rds = next(line.split() for line in report.splitlines() if line.strip().startswith("AmazonRDS "))
+    assert float(rds[1].rstrip("%")) > 10 and float(rds[3].rstrip("%")) < 5  # its carbon found in EC2, not Other
+    own, every = (next(line for line in report.splitlines() if line.strip().startswith(label))
+                  for label in ("own bucket", "every service"))
+    assert float(every.split()[3].rstrip("%")) < float(own.split()[4].rstrip("%"))  # EC2 holdout error drops

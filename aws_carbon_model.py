@@ -1829,7 +1829,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
     # 2. The same data fitted several ways
     say("\n2. Fit options (in-sample WAPE of account totals; holdout = Other bucket on held-out accounts)")
     say(f"   {'features':<34}{'weights':>8}{'EC2':>7}{'S3':>7}{'Other':>7}{'holdout':>9}{'baseline':>9}{'gain':>7}")
-    results, best = [], None
+    results, best, best_comp = [], None, None
     has_components = "component" in sm and (sm["component"] != "").any()
     for label, comp, cross in DIAGNOSE_SPECS:
         if comp and not has_components:
@@ -1847,14 +1847,17 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
             score = cv["improvement"] if np.isfinite(cv["improvement"]) else -1e9
             if best is None or score > best[0]:
                 best = (score, label, power, ds, fits)
+            if comp and (best_comp is None or score > best_comp[0]):
+                best_comp = (score, label, power, ds, fits)
             del fits
             say(f"   {label:<34}{power:8.1f}{pct(cal.get('EC2')):>7}{pct(cal.get('S3')):>7}{pct(cal.get('Other')):>7}"
                 f"{pct(cv['other_wape_model']):>9}{pct(cv['other_wape_baseline']):>9}{pct(cv['improvement']):>7}")
             log.info("Diagnose: %s, weight power %.1f done", label, power)
 
-    # 3. Coefficients of the option that does best on held-out accounts
-    _, label, power, ds, fits = best
-    say(f"\n3. Coefficients, best option: {label}, weights {power:.1f} (kg per list-price $, at alpha = 1)")
+    # 3. Coefficients of the option that does best on held-out accounts (with components, when there are some)
+    _, label, power, ds, fits = best_comp or best
+    say(f"\n3. Coefficients, best option{' with components' if best_comp else ''}: {label}, weights {power:.1f} "
+        "(kg per list-price $, at alpha = 1)")
     say(f"   {'feature':<36}{'bucket':<11}{'share':>7}{'accts':>7}{'scope2':>9}{'s1+3':>9}{'total':>9}")
     fst = ds.feature_stats.set_index("feature")
     order = [f for f in ds.features if bucket_of(f) != "Other" or f == LONG_TAIL]
@@ -1874,7 +1877,86 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
     say("   Region multipliers (scope2 / s1+3), largest Regions: " + ", ".join(
         f"{ds.regions[r]} {fits['scope2_lbm'][0][r]:.2f}/{fits['scope1_3_lbm'][0][r]:.2f}"
         for r in rs.index[:10] if "scope2_lbm" in fits and "scope1_3_lbm" in fits))
+
+    # 4. Which spend explains each bucket's carbon, account by account
+    lines.extend(_bucket_attribution(ds, fits, cfg))
     return "\n".join(lines)
+
+
+def _bucket_attribution(ds: Dataset, fits: dict, cfg: Settings, buckets=("EC2", "S3", "Other")) -> list:
+    """Each bucket's carbon per account, regressed on the Region-weighted spend of the bucket's own services,
+    then of every service: shows whether AWS reports a service's carbon under another bucket."""
+    out = []
+    say = out.append
+    pct = lambda x: "  n/a" if x is None or not np.isfinite(x) else f"{100 * x:4.0f}%"
+    cols = [j for j, f in enumerate(ds.features) if "@" not in f]  # copies repeat their feature's spend
+    feats = [ds.features[j] for j in cols]
+    accounts, acc = np.unique(ds.account, return_inverse=True)
+    nA = len(accounts)
+    raw = np.column_stack([np.bincount(acc, weights=ds.X[:, j], minlength=nA) for j in cols])
+    A, Y = {}, {}
+    for g, (alpha, _, _) in fits.items():
+        a = np.where(np.isfinite(alpha), alpha, 1.0)[ds.ridx]
+        A[g] = np.column_stack([np.bincount(acc, weights=ds.X[:, j] * a, minlength=nA) for j in cols])
+        Y[g] = np.column_stack([np.bincount(acc[ds.bucket == b], weights=ds.targets[g][ds.bucket == b], minlength=nA)
+                                for b in buckets])
+    rng = np.random.default_rng(cfg.seed)
+    order = rng.permutation(nA)
+    folds = np.array_split(order, min(cfg.folds, nA))
+
+    def fit(use, rows):
+        return {g: [nnls(A[g][np.ix_(rows, use[k])], Y[g][rows, k], maxiter=50 * len(feats))[0]
+                    for k in range(len(buckets))] for g in fits}
+
+    def predict(coef, use, rows):
+        return sum(np.column_stack([A[g][np.ix_(rows, use[k])] @ coef[g][k] for k in range(len(buckets))])
+                   for g in fits)
+
+    actual = sum(Y.values())
+    variants = {
+        "own bucket's services": [[i for i, f in enumerate(feats) if bucket_of(f) == b or (b == "Other" and f == LONG_TAIL)]
+                                  for b in buckets],
+        "every service": [list(range(len(feats)))] * len(buckets),
+    }
+    say("\n4. Carbon per account explained by spend (plain least squares on account totals; Region multipliers from 3.)")
+    say(f"   {'spend used':<24}" + "".join(f"{b + ' in':>10}{b + ' out':>10}" for b in buckets))
+    every_rows = np.arange(nA)
+    kept = {}
+    for label, use in variants.items():
+        coef = fit(use, every_rows)
+        pin = predict(coef, use, every_rows)
+        pout = np.zeros_like(actual)
+        for f in folds:
+            train = np.setdiff1d(every_rows, f)
+            pout[f] = predict(fit(use, train), use, f)
+        w = lambda p, k: float(np.abs(p[:, k] - actual[:, k]).sum() / max(actual[:, k].sum(), 1e-12))
+        say(f"   {label:<24}" + "".join(f"{pct(w(pin, k)):>10}{pct(w(pout, k)):>10}" for k in range(len(buckets))))
+        kept[label] = (coef, use, pin)
+    coef, use, pin = kept["every service"]
+    say("   Share of each bucket's carbon attributed to each service's spend, every service used:")
+    say(f"   {'feature':<36}" + "".join(f"{b:>9}" for b in buckets) + f"{'kg/$ total':>12}{'list $k':>10}")
+    contrib = np.zeros((len(feats), len(buckets)))
+    kgusd = np.zeros((len(feats), len(buckets)))
+    for k in range(len(buckets)):
+        for g in fits:
+            contrib[use[k], k] += coef[g][k] * A[g][:, use[k]].sum(axis=0)
+            kgusd[use[k], k] += coef[g][k]
+    share = contrib / np.maximum(actual.sum(axis=0), 1e-12)
+    for i in np.argsort(-contrib.sum(axis=1))[:25]:
+        if contrib[i].sum() <= 0:
+            break
+        say(f"   {feats[i]:<36}" + "".join(f"{pct(share[i, k]):>9}" for k in range(len(buckets)))
+            + f"{kgusd[i].sum():12.4f}{raw[:, i].sum() / 1000:10.0f}")
+    k = buckets.index("Other")
+    res = actual[:, k] - pin[:, k]
+    say("   Accounts the Other bucket fits worst (every service used): account, Other tCO2e actual / fitted, "
+        "Other list $k, largest spend")
+    other_cols = [i for i, f in enumerate(feats) if bucket_of(f) == "Other"]
+    for a in np.argsort(-np.abs(res))[:12]:
+        top = np.argsort(-raw[a])[:3]
+        say(f"   ...{str(accounts[a])[-4:]}  {actual[a, k] / 1000:8.1f} / {pin[a, k] / 1000:8.1f}  "
+            f"{raw[a, other_cols].sum() / 1000:8.0f}  " + ", ".join(f"{feats[i]} {raw[a, i] / 1000:.0f}k" for i in top))
+    return out
 
 
 # ---------------------------------------------------------------------------
