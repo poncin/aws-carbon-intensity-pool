@@ -1,0 +1,4 @@
+-r requirements.txt
+boto3>=1.40
+# Only to query Databricks from outside a notebook or job:
+databricks-sql-connector>=3.0

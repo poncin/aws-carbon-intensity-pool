@@ -1,0 +1,188 @@
+{
+  "accounts": "50-199",
+  "carbon_model_version": "v3.0.1",
+  "contributor": "example-synthetic",
+  "holdout_wape": {
+    "baseline": 0.1083,
+    "model": 0.0136
+  },
+  "price_basis": "list",
+  "schema_version": 1,
+  "scope_groups": {
+    "scope1_3_lbm": {
+      "regions": {
+        "ap-south-1": {
+          "accounts": "50-199",
+          "log_alpha": 0.046638,
+          "se": 0.012339
+        },
+        "ap-southeast-2": {
+          "accounts": "50-199",
+          "log_alpha": 0.004997,
+          "se": 0.005096
+        },
+        "eu-central-1": {
+          "accounts": "50-199",
+          "log_alpha": -0.037067,
+          "se": 0.009262
+        },
+        "eu-west-3": {
+          "accounts": "10-49",
+          "log_alpha": -0.092421,
+          "se": 0.008531
+        }
+      },
+      "services": {
+        "AWSBackup": {
+          "accounts": "50-199",
+          "log_beta": -4.964246,
+          "se": 0.394529
+        },
+        "AWSELB": {
+          "accounts": "50-199",
+          "log_beta": -4.997652,
+          "se": 0.122344
+        },
+        "AWSGlue": {
+          "accounts": "10-49",
+          "log_beta": -4.02661,
+          "se": 0.093011
+        },
+        "AWSLambda": {
+          "accounts": "50-199",
+          "log_beta": -4.275895,
+          "se": 0.065984
+        },
+        "AmazonCloudFront": {
+          "accounts": "10-49",
+          "global_only": true,
+          "log_beta": -5.210691,
+          "se": 0.011298
+        },
+        "AmazonCloudWatch": {
+          "accounts": "50-199",
+          "log_beta": -5.112737,
+          "se": 0.236519
+        },
+        "AmazonDynamoDB": {
+          "accounts": "10-49",
+          "log_beta": -4.239143,
+          "se": 0.047873
+        },
+        "AmazonEC2": {
+          "accounts": "50-199",
+          "log_beta": -3.550745,
+          "se": 0.00878
+        },
+        "AmazonES": {
+          "accounts": "10-49",
+          "log_beta": -3.62234,
+          "se": 0.01558
+        },
+        "AmazonRDS": {
+          "accounts": "50-199",
+          "log_beta": -3.769752,
+          "se": 0.010775
+        },
+        "AmazonS3": {
+          "accounts": "50-199",
+          "log_beta": -4.404854,
+          "se": 0.004214
+        }
+      }
+    },
+    "scope2_lbm": {
+      "regions": {
+        "ap-south-1": {
+          "accounts": "50-199",
+          "log_alpha": 0.275785,
+          "se": 0.055279
+        },
+        "ap-southeast-2": {
+          "accounts": "50-199",
+          "log_alpha": 0.078028,
+          "se": 0.047831
+        },
+        "eu-central-1": {
+          "accounts": "50-199",
+          "log_alpha": -0.283998,
+          "se": 0.051157
+        },
+        "eu-west-3": {
+          "accounts": "10-49",
+          "log_alpha": -2.273809,
+          "se": 0.049918
+        }
+      },
+      "services": {
+        "AWSBackup": {
+          "accounts": "50-199",
+          "log_beta": -3.56593,
+          "se": 0.437187
+        },
+        "AWSELB": {
+          "accounts": "50-199",
+          "log_beta": -4.011634,
+          "se": 0.163469
+        },
+        "AWSGlue": {
+          "accounts": "10-49",
+          "log_beta": -2.754836,
+          "se": 0.120222
+        },
+        "AWSLambda": {
+          "accounts": "50-199",
+          "log_beta": -3.045353,
+          "se": 0.087123
+        },
+        "AmazonCloudFront": {
+          "accounts": "10-49",
+          "global_only": true,
+          "log_beta": -4.567894,
+          "se": 0.003554
+        },
+        "AmazonCloudWatch": {
+          "accounts": "50-199",
+          "log_beta": -3.930126,
+          "se": 0.656974
+        },
+        "AmazonDynamoDB": {
+          "accounts": "10-49",
+          "log_beta": -3.470635,
+          "se": 0.091205
+        },
+        "AmazonEC2": {
+          "accounts": "50-199",
+          "log_beta": -2.380025,
+          "se": 0.050741
+        },
+        "AmazonES": {
+          "accounts": "10-49",
+          "log_beta": -2.507502,
+          "se": 0.049285
+        },
+        "AmazonRDS": {
+          "accounts": "50-199",
+          "log_beta": -2.396745,
+          "se": 0.046032
+        },
+        "AmazonS3": {
+          "accounts": "50-199",
+          "log_beta": -3.563266,
+          "se": 0.049998
+        },
+        "AmazonVPC": {
+          "accounts": "50-199",
+          "log_beta": -4.639955,
+          "se": 0.758647
+        }
+      }
+    }
+  },
+  "script_version": "0.2.0",
+  "window": {
+    "end": "2026-10",
+    "months": 12,
+    "start": "2025-11"
+  }
+}

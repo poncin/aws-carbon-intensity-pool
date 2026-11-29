@@ -1,0 +1,16 @@
+# Your own data and models never belong in this repository
+data/
+data_*/
+model/
+model_*/
+demo/
+*.parquet
+/carbon.csv
+/spend.csv
+estimate*.csv
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.DS_Store

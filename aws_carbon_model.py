@@ -1,0 +1,1586 @@
+#!/usr/bin/env python3
+"""
+aws_carbon_model.py - estimate AWS carbon emissions from list-price spend per service,
+and pool the coefficients across companies without sharing any spend.
+
+The model is fitted on one company's AWS estate. It learns an emission intensity per
+service (beta, kgCO2e per list-price USD) and a multiplier per Region (alpha):
+
+    emissions[account, region, month, bucket]
+        = alpha[region] * sum_{s in bucket} beta[s] * list_spend[account, region, month, s]
+
+The target comes from the AWS Sustainability API, which reports EC2, S3 and CloudFront
+separately and every other service as "Other". Spend comes from a FOCUS export (ListCost,
+public list prices only). Two scope groups are fitted separately: Scope 2 location-based,
+and Scope 1 + Scope 3 location-based.
+
+Companies can share their coefficients (never their spend) as a contribution file. The
+files are pooled with a random-effects model on the log scale, and the pooled values are
+fed back to each company as a prior that mainly helps services it has little data on.
+
+Subcommands
+  pull       download carbon (AWS Sustainability API) and list-price spend (FOCUS) into CSVs
+  fit        fit, validate on held-out accounts, write model/ files (optionally --prior)
+  predict    estimate a project's monthly emissions from forecast list-price spend
+  export     write the shareable contribution file: coefficients only, no spend
+  validate   check contribution files against the protocol
+  combine    pool contribution files into a prior, with a report
+  simulate   write synthetic data for one or several companies, to test the pipeline
+
+Examples
+  python aws_carbon_model.py pull --start 2025-11 --end 2026-10 --focus-table finops.focus.aws
+  python aws_carbon_model.py fit --data data --out model
+  python aws_carbon_model.py export --model model/model.json --contributor acme-energy
+  python aws_carbon_model.py combine contributions/v3.0.1/*.json --out pooled/v3.0.1/prior.json
+  python aws_carbon_model.py fit --data data --out model --prior pooled/v3.0.1/prior.json --self acme-energy
+  python aws_carbon_model.py predict --model model/model.json --project examples/project.csv
+
+Requirements: Python 3.9+, numpy, pandas, scipy. `pull` also needs boto3, and
+databricks-sql-connector when it queries Databricks from outside a notebook.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import os
+import re
+import sys
+import time
+from dataclasses import asdict, dataclass
+from datetime import timedelta
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import nnls
+
+SCRIPT_VERSION = "0.2.0"
+SCHEMA_VERSION = 1
+log = logging.getLogger("aws_carbon_model")
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+BUCKETS = ["EC2", "S3", "CloudFront", "Other"]
+LONG_TAIL = "LONG_TAIL"
+KEYS = ["month", "account_id", "region", "bucket"]
+SCOPE_GROUP_NAMES = ("scope2_lbm", "scope1_3_lbm", "total_lbm")
+
+# Carbon bucket of each AWS product code (FOCUS x_ServiceCode). Everything else is "Other".
+CARBON_BUCKET_BY_SERVICE = {"AmazonEC2": "EC2", "AmazonS3": "S3", "AmazonCloudFront": "CloudFront"}
+
+# AWS Sustainability API emission types -> carbon.csv columns (kgCO2e)
+EMISSION_TYPES = {
+    "TOTAL_LBM_CARBON_EMISSIONS": "total_lbm_kg",
+    "TOTAL_SCOPE_1_CARBON_EMISSIONS": "scope1_kg",
+    "TOTAL_SCOPE_2_LBM_CARBON_EMISSIONS": "scope2_lbm_kg",
+    "TOTAL_SCOPE_3_LBM_CARBON_EMISSIONS": "scope3_lbm_kg",
+}
+CARBON_COLS = list(EMISSION_TYPES.values())
+
+# FOCUS column names (AWS Data Exports "FOCUS 1.2 with AWS columns"). Adjust if your table differs.
+FOCUS_COLUMNS = {
+    "period": "ChargePeriodStart",
+    "account": "SubAccountId",
+    "region": "RegionId",
+    "service": "x_ServiceCode",  # AWS product code, e.g. AmazonEC2
+    "service_fallback": "ServiceName",
+    "list_cost": "ListCost",  # public list price
+    "billed_cost": "BilledCost",
+    "provider": "ProviderName",
+    "category": "ChargeCategory",
+    "charge_class": "ChargeClass",
+}
+FOCUS_PROVIDERS = ("AWS", "AMAZON WEB SERVICES")  # compared upper-case
+
+CONTRIBUTOR_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,39}$")
+REGION_RE = re.compile(r"^[a-z0-9-]+$")
+SERVICE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+VERSION_RE = re.compile(r"^v\d+(\.\d+)*$")
+ACCOUNT_BANDS = [(1000, "1000+"), (200, "200-999"), (50, "50-199"), (10, "10-49"), (0, "<10")]
+MIN_EXPORT_ACCOUNTS = 3     # a service or Region seen in fewer accounts is not exported
+MIN_EXPORT_DRAWS = 30       # bootstrap draws needed for a standard error
+TAU_DEFAULT = 0.15          # between-company spread (log scale) assumed when it cannot be estimated
+TAU_FLOOR_SERVICE = 0.05    # spreads are never assumed smaller than this: prices and mixes always differ
+TAU_FLOOR_REGION = 0.02
+TAU_PSEUDO_COMPANIES = 4    # a service's own spread is blended with the pooled spread, as if from 4 more companies
+SE_FLOOR = 1e-3
+
+
+def bucket_of(service) -> str:
+    return CARBON_BUCKET_BY_SERVICE.get(str(service), "Other")
+
+
+def norm_region(region) -> str:
+    if region is None or (isinstance(region, float) and math.isnan(region)):
+        return "global"
+    r = str(region).strip().lower()
+    return "global" if r in ("", "global", "noregion", "no region", "nan", "none") else r
+
+
+def account_band(n: int) -> str:
+    return next(label for floor, label in ACCOUNT_BANDS if n >= floor)
+
+
+def _month_bounds(start: str, end: str):
+    """'YYYY-MM' inclusive months -> (first day, first day after the last month)."""
+    s = pd.Period(start, freq="M").start_time.date()
+    e = (pd.Period(end, freq="M") + 1).start_time.date()
+    return s, e
+
+
+def _version_key(v: str):
+    return tuple(int(x) if x.isdigit() else x for x in re.findall(r"\d+|[a-zA-Z]+", str(v)))
+
+
+def _num(x):
+    """JSON-safe float: None for missing or non-finite values."""
+    return None if x is None or not np.isfinite(x) else float(x)
+
+
+# ---------------------------------------------------------------------------
+# Pull: AWS Sustainability (target)
+# ---------------------------------------------------------------------------
+
+def _boto_config():
+    from botocore.config import Config
+
+    return Config(retries={"max_attempts": 10, "mode": "adaptive"})
+
+
+def _session(profile: str | None):
+    import boto3
+
+    return boto3.Session(profile_name=profile) if profile else boto3.Session()
+
+
+def _unit_to_kg(unit: str | None) -> float:
+    key = re.sub(r"[^a-z0-9]", "", (unit or "MTCO2e").lower())
+    table = {"mtco2e": 1000.0, "tco2e": 1000.0, "kgco2e": 1.0, "gco2e": 0.001}
+    if key not in table:
+        raise ValueError(f"Unexpected emissions unit: {unit!r}")
+    return table[key]
+
+
+def pull_carbon(session, start: str, end: str) -> pd.DataFrame:
+    """Monthly emissions per account, Region and reported service, converted to kgCO2e."""
+    client = session.client("sustainability", region_name="us-east-1", config=_boto_config())
+    s, e = _month_bounds(start, end)
+    last_day = e - timedelta(days=1)
+    req = {
+        "TimePeriod": {"Start": f"{s:%Y-%m-%d}T00:00:00Z", "End": f"{last_day:%Y-%m-%d}T23:59:59.999Z"},
+        "GroupBy": ["USAGE_ACCOUNT_ID", "REGION", "SERVICE"],
+        "EmissionsTypes": list(EMISSION_TYPES),
+        "Granularity": "MONTHLY",
+        "MaxResults": 5000,
+    }
+    rows, pages = [], 0
+    while True:
+        resp = client.get_estimated_carbon_emissions(**req)
+        pages += 1
+        for r in resp.get("Results", []):
+            dims = r.get("DimensionsValues", {})
+            row = {
+                "month": r["TimePeriod"]["Start"][:7],
+                "account_id": str(dims.get("USAGE_ACCOUNT_ID", "")).zfill(12),
+                "region": norm_region(dims.get("REGION")),
+                "service_reported": dims.get("SERVICE", ""),
+                "model_version": r.get("ModelVersion", ""),
+            }
+            values = r.get("EmissionsValues", {})
+            for etype, col in EMISSION_TYPES.items():
+                v = values.get(etype)
+                row[col] = 0.0 if v is None else float(v["Value"]) * _unit_to_kg(v.get("Unit"))
+            rows.append(row)
+        token = resp.get("NextToken")
+        if not token:
+            break
+        req["NextToken"] = token
+    log.info("Carbon: %d rows in %d pages", len(rows), pages)
+    df = pd.DataFrame(rows, columns=["month", "account_id", "region", "service_reported", "model_version"] + CARBON_COLS)
+    df["bucket"] = df["service_reported"].map(bucket_of)
+    log.info("Services reported by AWS Sustainability: %s", ", ".join(map(str, sorted(df["service_reported"].unique()))))
+    return df.groupby(["month", "account_id", "region", "bucket", "model_version"], as_index=False)[CARBON_COLS].sum()
+
+
+# ---------------------------------------------------------------------------
+# Pull: FOCUS list-price spend (Databricks or Athena)
+# ---------------------------------------------------------------------------
+
+def focus_sql(table: str, start: str, end: str, dialect: str = "spark", extra_where: str | None = None) -> str:
+    c = FOCUS_COLUMNS
+    s, e = _month_bounds(start, end)
+    if dialect == "athena":
+        month = f"date_format(date_trunc('month', {c['period']}), '%Y-%m')"
+        lo, hi = f"TIMESTAMP '{s:%Y-%m-%d} 00:00:00'", f"TIMESTAMP '{e:%Y-%m-%d} 00:00:00'"
+    else:
+        month = f"date_format(date_trunc('MONTH', {c['period']}), 'yyyy-MM')"
+        lo, hi = f"'{s:%Y-%m-%d}'", f"'{e:%Y-%m-%d}'"
+    providers = ", ".join(f"'{p}'" for p in FOCUS_PROVIDERS)
+    extra = f"\n  AND ({extra_where})" if extra_where else ""
+    return f"""SELECT {month} AS month,
+       {c['account']} AS account_id,
+       coalesce({c['region']}, 'global') AS region,
+       coalesce({c['service']}, {c['service_fallback']}) AS service,
+       sum({c['list_cost']}) AS spend_usd,
+       sum(CASE WHEN {c['list_cost']} IS NULL THEN {c['billed_cost']} ELSE 0 END) AS billed_without_list_usd
+FROM {table}
+WHERE upper({c['provider']}) IN ({providers})
+  AND {c['category']} = 'Usage'
+  AND ({c['charge_class']} IS NULL OR {c['charge_class']} <> 'Correction')
+  AND coalesce({c['service']}, '') NOT LIKE 'AWS%Support%'
+  AND {c['period']} >= {lo} AND {c['period']} < {hi}{extra}
+GROUP BY 1, 2, 3, 4"""
+
+
+def _run_databricks(sql: str) -> pd.DataFrame:
+    try:  # inside a Databricks notebook or job
+        from pyspark.sql import SparkSession
+
+        spark = SparkSession.getActiveSession()
+        if spark is not None:
+            return spark.sql(sql).toPandas()
+    except ImportError:
+        pass
+    from databricks import sql as dbsql  # from a laptop or server, through a SQL warehouse
+
+    with dbsql.connect(
+        server_hostname=os.environ["DATABRICKS_SERVER_HOSTNAME"],
+        http_path=os.environ["DATABRICKS_HTTP_PATH"],
+        access_token=os.environ["DATABRICKS_TOKEN"],
+    ) as conn, conn.cursor() as cur:
+        cur.execute(sql)
+        return cur.fetchall_arrow().to_pandas()
+
+
+def _run_athena(sql: str, session, database=None, workgroup=None, output=None) -> pd.DataFrame:
+    ath = session.client("athena", config=_boto_config())
+    kw = {"QueryString": sql, "WorkGroup": workgroup or "primary"}
+    if database:
+        kw["QueryExecutionContext"] = {"Database": database}
+    if output:
+        kw["ResultConfiguration"] = {"OutputLocation": output}
+    qid = ath.start_query_execution(**kw)["QueryExecutionId"]
+    while True:
+        status = ath.get_query_execution(QueryExecutionId=qid)["QueryExecution"]["Status"]
+        if status["State"] in ("SUCCEEDED", "FAILED", "CANCELLED"):
+            break
+        time.sleep(2)
+    if status["State"] != "SUCCEEDED":
+        raise SystemExit(f"Athena query {status['State']}: {status.get('StateChangeReason', '')}")
+    header, rows, token = None, [], None
+    while True:
+        kw = {"QueryExecutionId": qid, "MaxResults": 1000}
+        if token:
+            kw["NextToken"] = token
+        resp = ath.get_query_results(**kw)
+        for row in resp["ResultSet"]["Rows"]:
+            values = [d.get("VarCharValue") for d in row["Data"]]
+            if header is None:
+                header = values
+            else:
+                rows.append(values)
+        token = resp.get("NextToken")
+        if not token:
+            break
+    return pd.DataFrame(rows, columns=header)
+
+
+def pull_spend_focus(table, start, end, engine="databricks", extra_where=None, session=None, athena=None) -> pd.DataFrame:
+    """Spend at public list price (FOCUS ListCost) per account, Region, service and month."""
+    sql = focus_sql(table, start, end, "athena" if engine == "athena" else "spark", extra_where)
+    log.info("FOCUS query (%s):\n%s", engine, sql)
+    df = _run_athena(sql, session, **(athena or {})) if engine == "athena" else _run_databricks(sql)
+    if df.empty:
+        raise SystemExit("The FOCUS query returned no rows: check FOCUS_COLUMNS, FOCUS_PROVIDERS and the dates.")
+    df.columns = [c.lower() for c in df.columns]
+    for col in ("spend_usd", "billed_without_list_usd"):
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+    missing = df["billed_without_list_usd"].sum() / max(df["spend_usd"].sum() + df["billed_without_list_usd"].sum(), 1e-12)
+    log.info("Usage without a list price: %.2f%% of billed cost (left out)", 100 * missing)
+    if missing > 0.01:
+        log.warning("More than 1%% of usage has no ListCost; the coefficients of those services are biased low")
+    df["region"] = df["region"].map(norm_region)
+    df["account_id"] = df["account_id"].astype(str).str.zfill(12)
+    df["service"] = df["service"].astype(str)
+    df["bucket"] = df["service"].map(bucket_of)
+    df["price_basis"] = "list"
+    top = df[df["bucket"] == "Other"].groupby("service")["spend_usd"].sum().nlargest(15)
+    log.info("Largest Other services (check none is an AWS Marketplace product): %s", ", ".join(top.index))
+    return df[["month", "account_id", "region", "service", "bucket", "spend_usd", "price_basis", "billed_without_list_usd"]]
+
+
+# ---------------------------------------------------------------------------
+# Dataset
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Settings:
+    model_version: str | None = None
+    months: int | None = 12
+    coverage: float = 0.01
+    min_accounts: int = 10
+    min_spend: float = 10.0
+    ridge: float = 1e-3
+    alpha_shrink: float = 0.01
+    weight_power: float = 1.0
+    folds: int = 5
+    bootstrap: int = 50
+    seed: int = 42
+    min_improvement: float = 0.20
+    max_calibration_wape: float = 0.10
+    prior_strength: float = 1.0
+
+
+@dataclass
+class Dataset:
+    X: np.ndarray            # rows x features, list-price USD
+    targets: dict            # scope group -> kgCO2e per row
+    bucket: np.ndarray       # carbon bucket per row
+    ridx: np.ndarray         # Region index per row
+    account: np.ndarray      # account id per row
+    row_spend: np.ndarray    # total spend per row
+    regions: list
+    features: list
+    feature_bucket: list
+    feature_global: list     # True when all of a service's spend is in the "global" pseudo-Region
+    feature_stats: pd.DataFrame
+    region_accounts: dict
+    months: list
+    model_version: str
+    price_basis: str
+    info: dict
+
+
+def load_csvs(data_dir: Path):
+    carbon = pd.read_csv(data_dir / "carbon.csv", dtype={"account_id": str, "month": str, "model_version": str})
+    spend = pd.read_csv(data_dir / "spend.csv", dtype={"account_id": str, "month": str, "service": str})
+    return carbon, spend
+
+
+def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_services=()) -> Dataset:
+    """Join carbon and spend on account x Region x month x bucket. keep_services bypass the coverage threshold."""
+    carbon, spend = carbon.copy(), spend.copy()
+    for df in (carbon, spend):
+        df["account_id"] = df["account_id"].astype(str).str.strip().str.zfill(12)
+        df["region"] = df["region"].map(norm_region)
+        df["month"] = df["month"].astype(str).str[:7]
+    for col in CARBON_COLS:
+        if col not in carbon:
+            carbon[col] = 0.0
+
+    bases = set(spend["price_basis"].dropna().astype(str)) if "price_basis" in spend else set()
+    price_basis = "list" if bases == {"list"} else ("unknown" if not bases else "+".join(sorted(bases)))
+    if price_basis != "list":
+        log.warning("Spend is not at public list price (%s); the model cannot be exported", price_basis)
+
+    versions = sorted(carbon["model_version"].fillna("").astype(str).unique(), key=_version_key)
+    version = cfg.model_version or versions[-1]
+    if len(versions) > 1:
+        log.warning("Carbon data mixes model versions %s; using %s only", versions, version)
+    carbon = carbon[carbon["model_version"].fillna("").astype(str) == version]
+
+    months = sorted(set(carbon["month"]) & set(spend["month"]))
+    if not months:
+        raise SystemExit("Carbon and spend data share no month.")
+    if cfg.months:
+        months = months[-cfg.months:]
+    carbon = carbon[carbon["month"].isin(months)]
+    spend = spend[spend["month"].isin(months) & (spend["spend_usd"] > 0)].copy()
+    spend["bucket"] = spend["service"].map(bucket_of)
+    spend.loc[spend["bucket"] == "CloudFront", "region"] = "global"  # AWS reports CloudFront under Global
+
+    # Services below the coverage threshold share one LONG_TAIL coefficient, unless a prior covers them
+    other = spend[spend["bucket"] == "Other"]
+    stats = other.groupby("service").agg(spend=("spend_usd", "sum"), n_accounts=("account_id", "nunique"))
+    stats["share"] = stats["spend"] / max(stats["spend"].sum(), 1e-12)
+    keep = set(stats.index[(stats["share"] >= cfg.coverage) & (stats["n_accounts"] >= cfg.min_accounts)])
+    keep |= set(keep_services) & set(stats.index)
+    spend["feature"] = np.where((spend["bucket"] != "Other") | spend["service"].isin(keep), spend["service"], LONG_TAIL)
+
+    fstats = spend.groupby(["bucket", "feature"]).agg(spend_usd=("spend_usd", "sum"), n_accounts=("account_id", "nunique"))
+    fstats["share_of_bucket"] = fstats["spend_usd"] / fstats.groupby(level=0)["spend_usd"].transform("sum")
+    fstats = fstats.reset_index()
+    fstats["bucket_order"] = fstats["bucket"].map({b: i for i, b in enumerate(BUCKETS)})
+    fstats["is_tail"] = fstats["feature"] == LONG_TAIL
+    fstats = fstats.sort_values(["bucket_order", "is_tail", "spend_usd"], ascending=[True, True, False])
+    features = fstats["feature"].tolist()
+    global_only = spend.groupby("feature")["region"].agg(lambda r: bool((r == "global").all())).to_dict()
+
+    wide = spend.pivot_table(index=KEYS, columns="feature", values="spend_usd", aggfunc="sum", fill_value=0.0)
+    wide = wide.reindex(columns=features, fill_value=0.0)
+    row_spend = wide.sum(axis=1)
+    info = {"rows_with_spend": int(len(wide))}
+    keep_rows = (row_spend >= cfg.min_spend).to_numpy()
+    info["rows_below_min_spend"] = int((~keep_rows).sum())
+    wide = wide[keep_rows]
+
+    present = set(zip(carbon["month"], carbon["account_id"]))  # account-months AWS reports at all
+    idx = wide.index.to_frame(index=False)
+    has_carbon = np.fromiter(((m, a) in present for m, a in zip(idx["month"], idx["account_id"])), bool, len(idx))
+    info["rows_without_carbon_data"] = int((~has_carbon).sum())
+    wide = wide[has_carbon]
+
+    cagg = carbon.groupby(KEYS)[CARBON_COLS].sum()
+    target = cagg.reindex(wide.index).fillna(0.0)
+    unmatched = cagg.index.difference(wide.index)
+    info["carbon_rows_without_spend"] = int(len(unmatched))
+    info["kg_without_spend"] = float(cagg.loc[unmatched, "total_lbm_kg"].sum())
+    info["kg_total"] = float(cagg["total_lbm_kg"].sum())
+
+    scope_sum = target["scope1_kg"] + target["scope2_lbm_kg"] + target["scope3_lbm_kg"]
+    if scope_sum.sum() > 0:
+        gap = abs(target["total_lbm_kg"].sum() - scope_sum.sum()) / max(target["total_lbm_kg"].sum(), 1e-12)
+        info["scope_sum_gap"] = float(gap)
+        if gap > 0.01:
+            log.warning("Scope 1+2+3 differs from total LBM by %.1f%%", 100 * gap)
+        targets = {
+            "scope2_lbm": target["scope2_lbm_kg"].to_numpy(float),
+            "scope1_3_lbm": (target["scope1_kg"] + target["scope3_lbm_kg"]).to_numpy(float),
+        }
+    else:
+        log.warning("No scope breakdown in carbon data; fitting total LBM as one group")
+        targets = {"total_lbm": target["total_lbm_kg"].to_numpy(float)}
+
+    idx = wide.index.to_frame(index=False)
+    regions = sorted(idx["region"].unique())
+    rmap = {r: i for i, r in enumerate(regions)}
+    info.update(rows_used=int(len(wide)), accounts=int(idx["account_id"].nunique()), regions=len(regions))
+    return Dataset(
+        X=wide.to_numpy(float),
+        targets=targets,
+        bucket=idx["bucket"].to_numpy(),
+        ridx=idx["region"].map(rmap).to_numpy(int),
+        account=idx["account_id"].to_numpy(),
+        row_spend=wide.sum(axis=1).to_numpy(float),
+        regions=regions,
+        features=features,
+        feature_bucket=fstats["bucket"].tolist(),
+        feature_global=[global_only.get(f, False) for f in features],
+        feature_stats=fstats.drop(columns=["bucket_order", "is_tail"]),
+        region_accounts=idx.groupby("region")["account_id"].nunique().to_dict(),
+        months=months,
+        model_version=version,
+        price_basis=price_basis,
+        info=info,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Estimation
+# ---------------------------------------------------------------------------
+
+def _rel_change(new, old):
+    return float(np.max(np.abs(new - old) / np.maximum(np.abs(old), 1e-12))) if old.size else 0.0
+
+
+def _prior_offsets(alpha, beta, prior):
+    """Company scale u and level o that line its coefficients up with the pooled (log) values."""
+    def wmean(v, w):
+        return float((v * w).sum() / w.sum()) if w.sum() > 0 else 0.0
+
+    ok_a = prior["mA"] & np.isfinite(alpha) & (alpha > 0)
+    u = wmean(np.log(alpha[ok_a]) - prior["pA"][ok_a], 1 / prior["vA"][ok_a]) if ok_a.any() else 0.0
+    ok_b = prior["mB"] & ~prior["gB"] & (beta > 0)  # global-only services carry no Region scale
+    o = wmean(np.log(beta[ok_b]) - prior["pB"][ok_b], 1 / prior["vB"][ok_b]) if ok_b.any() else 0.0
+    return u, o
+
+
+def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
+                 alpha_start=None, beta_init=None, prior=None, fixed=None, max_iter=100, tol=1e-6):
+    """Alternating non-negative least squares for y ~ alpha[ridx] * (X @ beta).
+
+    Without a prior, beta is shrunk lightly towards the pooled intensity and alpha towards the
+    EC2-based starting value alpha0. With a prior, covered services and Regions are shrunk towards
+    the pooled values instead, with a strength set by the pooled uncertainty and the data noise.
+    Regions marked `fixed` (the "global" pseudo-Region) keep alpha = 1: their multiplier cannot be
+    told apart from their services' intensity, so those services carry the whole intensity.
+    """
+    n_regions, p = len(region_spend), X.shape[1]
+    fixed = np.zeros(n_regions, bool) if fixed is None else np.asarray(fixed, bool)
+    alpha = (alpha0 if alpha_start is None else alpha_start).copy()
+    alpha[fixed] = 1.0
+    beta = np.zeros(p) if beta_init is None else beta_init.copy()
+    free_spend = np.where(fixed, 0.0, region_spend)
+    total = free_spend.sum()
+    k0 = float((free_spend * alpha0).sum() / total) if total > 0 else 1.0
+    ec2_prior = np.where(fixed, 1.0, alpha0 / (k0 if k0 > 0 else 1.0))
+    u = o = 0.0
+    G = np.zeros((p, p))
+    it = 0
+    for it in range(1, max_iter + 1):
+        if prior is not None:
+            u, o = _prior_offsets(alpha, beta, prior)
+
+        # beta step: weighted NNLS with a per-service penalty
+        Z = X * alpha[ridx][:, None]
+        Zw = Z * w[:, None]
+        z = Z.sum(axis=1)
+        denom = float((w * z * z).sum())
+        beta0 = float((w * z * y).sum()) / denom if denom > 0 else 0.0
+        G = Zw.T @ Z
+        h = Zw.T @ y
+        diag = np.diag(G).copy()
+        floor = 1e-6 * (diag.mean() if diag.mean() > 0 else 1.0)  # services absent from this sample
+        lam = ridge * diag + floor  # relative ridge: proportional to each service's own information
+        target = np.full(p, beta0)
+        if prior is not None:
+            bp = np.exp(prior["pB"] + o + np.where(prior["gB"], u, 0.0))
+            lp = prior["sigma2_b"] / np.maximum(bp ** 2 * prior["vB"], 1e-300)
+            lam = np.where(prior["mB"], lp + floor, lam)
+            target = np.where(prior["mB"], bp, target)
+        Gp = G + np.diag(lam)
+        hp = h + lam * target
+        try:
+            R = np.linalg.cholesky(Gp).T
+        except np.linalg.LinAlgError:
+            R = np.linalg.cholesky(Gp + 1e-9 * np.trace(Gp) / p * np.eye(p)).T
+        beta_new, _ = nnls(R, np.linalg.solve(R.T, hp), maxiter=50 * p)
+
+        # alpha step: closed form per Region, shrunk towards its prior
+        uvec = X @ beta_new
+        num = np.bincount(ridx, weights=w * uvec * y, minlength=n_regions)
+        den = np.bincount(ridx, weights=w * uvec * uvec, minlength=n_regions)
+        kappa = alpha_shrink * float(np.median(den[den > 0])) if (den > 0).any() else 0.0
+        a_target, kap = ec2_prior.copy(), np.full(n_regions, kappa)
+        if prior is not None:
+            ap = np.exp(prior["pA"] + u)
+            kp = prior["sigma2_a"] / np.maximum(ap ** 2 * prior["vA"], 1e-300)
+            a_target = np.where(prior["mA"], ap, a_target)
+            kap = np.where(prior["mA"], kp, kap)
+        alpha_new = np.where(den + kap > 0, (num + kap * a_target) / np.maximum(den + kap, 1e-300), a_target)
+        alpha_new = np.where(fixed, 1.0, np.maximum(alpha_new, 0.0))
+
+        # normalization: spend-weighted mean of the real Regions' alpha = 1
+        k = float((free_spend * alpha_new).sum() / total) if total > 0 else 1.0
+        if k > 0:
+            alpha_new, beta_new = np.where(fixed, 1.0, alpha_new / k), beta_new * k
+        change = max(_rel_change(alpha_new, alpha), _rel_change(beta_new, beta))
+        alpha, beta = alpha_new, beta_new
+        if change < tol:
+            break
+    if prior is not None:
+        u, o = _prior_offsets(alpha, beta, prior)
+    return {"alpha": alpha, "beta": beta, "iters": it, "G": G, "u": u, "o": o}
+
+
+def _weights(ds: Dataset, cfg: Settings):
+    delta = float(np.median(ds.row_spend)) if len(ds.row_spend) else 1.0
+    return 1.0 / np.power(ds.row_spend + delta, cfg.weight_power)
+
+
+def _alpha_init(ds: Dataset, y, mult):
+    """Region multiplier from observed EC2 intensity, normalized to 1."""
+    R = len(ds.regions)
+    m = (ds.bucket == "EC2") & (mult > 0)
+    num = np.bincount(ds.ridx[m], weights=y[m] * mult[m], minlength=R)
+    den = np.bincount(ds.ridx[m], weights=ds.row_spend[m] * mult[m], minlength=R)
+    if den.sum() <= 0 or num.sum() <= 0:
+        return np.ones(R)
+    a = np.where(den > 0, num / np.maximum(den, 1e-300), np.nan) / (num.sum() / den.sum())
+    return np.where(np.isfinite(a) & (a > 0), a, 1.0)
+
+
+def fit_group(ds: Dataset, y, w, mult, cfg: Settings, prior=None):
+    """Fit one scope group on the rows where mult > 0 (mult = row multiplicity)."""
+    m = mult > 0
+    R = len(ds.regions)
+    region_spend = np.bincount(ds.ridx[m], weights=ds.row_spend[m] * mult[m], minlength=R)
+    a0 = _alpha_init(ds, y, mult)
+    fixed = np.array([r == "global" for r in ds.regions])
+    args = (ds.X[m], y[m], ds.ridx[m], (w * mult)[m], region_spend, cfg.ridge, cfg.alpha_shrink, a0)
+    res = fit_bilinear(*args, fixed=fixed)
+    if prior is not None:
+        res = fit_bilinear(*args, alpha_start=res["alpha"], beta_init=res["beta"], prior=prior, fixed=fixed)
+    alpha = np.where(region_spend > 0, res["alpha"], np.nan)  # Region absent from this sample
+    return alpha, res["beta"], res
+
+
+def predict_rows(ds: Dataset, alpha, beta, rows):
+    a = alpha[ds.ridx[rows]]
+    return np.where(np.isfinite(a), a, 1.0) * (ds.X[rows] @ beta)
+
+
+# ---------------------------------------------------------------------------
+# Prior from the pool
+# ---------------------------------------------------------------------------
+
+def load_prior_groups(prior_doc: dict, self_id: str | None) -> dict:
+    """Pooled values per scope group; the leave-one-out version when self_id contributed."""
+    if self_id and self_id in prior_doc.get("leave_one_out", {}):
+        log.info("Using the pooled values computed without contributor '%s'", self_id)
+        return prior_doc["leave_one_out"][self_id]
+    if self_id:
+        log.info("Contributor '%s' is not in the pool; using all pooled values", self_id)
+    elif prior_doc.get("contributors"):
+        log.warning("No --self given: if you contributed, your own data is counted twice")
+    return prior_doc["scope_groups"]
+
+
+def prior_arrays(ds: Dataset, group: dict, sigma2: tuple, strength: float = 1.0) -> dict:
+    regs, svcs = group.get("regions", {}), group.get("services", {})
+
+    def var(e):
+        return max(e["se"], SE_FLOOR) ** 2 + e["tau"] ** 2
+
+    # a pooled service is used only when it is global-only in the pool exactly when it is here
+    same_kind = [f in svcs and bool(svcs[f].get("global_only", False)) == bool(gl)
+                 for f, gl in zip(ds.features, ds.feature_global)]
+    return {
+        "pA": np.array([regs[r]["log_alpha"] if r in regs else 0.0 for r in ds.regions]),
+        "vA": np.array([var(regs[r]) if r in regs else 1.0 for r in ds.regions]),
+        "mA": np.array([r in regs and r != "global" for r in ds.regions]),
+        "pB": np.array([svcs[f]["log_beta"] if f in svcs else 0.0 for f in ds.features]),
+        "vB": np.array([var(svcs[f]) if f in svcs else 1.0 for f in ds.features]),
+        "mB": np.array(same_kind),
+        "gB": np.array(ds.feature_global, bool),
+        "sigma2_b": strength * sigma2[0],  # strength scales the prior's precision
+        "sigma2_a": strength * sigma2[1],
+    }
+
+
+def effective_noise(ds: Dataset, G, beta, beta_draws):
+    """Noise levels that make the least-squares precision match the bootstrap spread.
+
+    Rows of one account are correlated, and differently for each service, so the raw least-squares
+    precision is too high. Each service gets the noise level its own bootstrap implies; services
+    the bootstrap cannot measure, and the Region multipliers, get the median level.
+    Returns (per-service vector, scalar), or None.
+    """
+    v = np.nanvar(beta_draws, axis=0, ddof=1)
+    d = np.diag(np.linalg.pinv(G))
+    zero_share = np.mean(np.nan_to_num(beta_draws) <= 0, axis=0)
+    ok = (np.array(ds.features) != LONG_TAIL) & (beta > 0) & (v > 0) & (d > 0) & (zero_share < 0.05)
+    if not ok.any():
+        return None
+    s = np.where(ok, v / np.where(d > 0, d, 1.0), np.nan)
+    med = float(np.nanmedian(s))
+    return np.where(ok, s, med), med
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+def account_wape(accounts, actual, pred) -> float:
+    df = pd.DataFrame({"a": accounts, "y": actual, "p": pred}).groupby("a").sum()
+    total = df["y"].sum()
+    return float((df["p"] - df["y"]).abs().sum() / total) if total > 0 else float("nan")
+
+
+def cross_validate(ds: Dataset, cfg: Settings, w, priors=None) -> dict:
+    priors = priors or {}
+    rng = np.random.default_rng(cfg.seed)
+    accounts = np.unique(ds.account)
+    rng.shuffle(accounts)
+    folds = np.array_split(accounts, min(cfg.folds, len(accounts)))
+    n, R = len(ds.row_spend), len(ds.regions)
+    other = ds.bucket == "Other"
+    pred_model = {g: np.zeros(n) for g in ds.targets}
+    pred_base = {g: np.zeros(n) for g in ds.targets}
+    for fold in folds:
+        test = np.isin(ds.account, fold)
+        train = ~test
+        for g, y in ds.targets.items():
+            alpha, beta, _ = fit_group(ds, y, w, train.astype(float), cfg, priors.get(g))
+            pred_model[g][test] = predict_rows(ds, alpha, beta, test)
+            # baseline: Other emissions / Other spend per Region, on the training folds
+            tr = train & other
+            num = np.bincount(ds.ridx[tr], weights=y[tr], minlength=R)
+            den = np.bincount(ds.ridx[tr], weights=ds.row_spend[tr], minlength=R)
+            pooled = num.sum() / den.sum() if den.sum() > 0 else 0.0
+            ratio = np.where(den > 0, num / np.maximum(den, 1e-300), pooled)
+            pred_base[g][test] = ratio[ds.ridx[test]] * ds.row_spend[test]
+    out = {}
+    for g, y in list(ds.targets.items()) + [("total_lbm", sum(ds.targets.values()))]:
+        pm = pred_model[g] if g in pred_model else sum(pred_model.values())
+        pb = pred_base[g] if g in pred_base else sum(pred_base.values())
+        wm = account_wape(ds.account[other], y[other], pm[other])
+        wb = account_wape(ds.account[other], y[other], pb[other])
+        out[g] = {"other_wape_model": wm, "other_wape_baseline": wb,
+                  "improvement": (1 - wm / wb) if wb and wb > 0 else float("nan")}
+    return out
+
+
+def calibration(ds: Dataset, fits: dict) -> dict:
+    rows = np.ones(len(ds.row_spend), bool)
+    pred = sum(predict_rows(ds, a, b, rows) for a, b, _ in fits.values())
+    actual = sum(ds.targets.values())
+    out = {}
+    for b in ("EC2", "S3"):
+        m = ds.bucket == b
+        if m.any() and actual[m].sum() > 0:
+            out[b] = account_wape(ds.account[m], actual[m], pred[m])
+    return out
+
+
+def bootstrap(ds: Dataset, cfg: Settings, w, priors=None) -> dict:
+    priors = priors or {}
+    rng = np.random.default_rng(cfg.seed + 1)
+    accounts, acc_idx = np.unique(ds.account, return_inverse=True)
+    draws = {g: {"alpha": [], "beta": []} for g in ds.targets}
+    for i in range(cfg.bootstrap):
+        counts = np.bincount(rng.integers(0, len(accounts), len(accounts)), minlength=len(accounts))
+        mult = counts[acc_idx].astype(float)
+        for g, y in ds.targets.items():
+            alpha, beta, _ = fit_group(ds, y, w, mult, cfg, priors.get(g))
+            draws[g]["alpha"].append(alpha)
+            draws[g]["beta"].append(beta)
+        if (i + 1) % 10 == 0:
+            log.info("Bootstrap %d/%d", i + 1, cfg.bootstrap)
+    return {g: {k: np.array(v) for k, v in d.items()} for g, d in draws.items()}
+
+
+# ---------------------------------------------------------------------------
+# Fit command
+# ---------------------------------------------------------------------------
+
+def _group_json(alpha, beta, draws):
+    return {
+        "alpha": [_num(a) for a in alpha],
+        "beta": [float(b) for b in beta],
+        "alpha_draws": [[_num(a) for a in row] for row in draws.get("alpha", [])],
+        "beta_draws": [[float(b) for b in row] for row in draws.get("beta", [])],
+    }
+
+
+def run_fit(ds: Dataset, cfg: Settings, out_dir: Path, prior_doc: dict | None = None, self_id: str | None = None) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    w = _weights(ds, cfg)
+    full = np.ones(len(ds.row_spend))
+
+    own = {g: fit_group(ds, y, w, full, cfg) for g, y in ds.targets.items()}
+    log.info("Fitted %s on own data", ", ".join(ds.targets))
+    log.info("Cross-validating on %d account folds", cfg.folds)
+    cv_own = cross_validate(ds, cfg, w)
+    own_draws = bootstrap(ds, cfg, w) if cfg.bootstrap > 0 else {}
+
+    fits, draws, cv, priors, prior_groups = own, own_draws, cv_own, {}, {}
+    if prior_doc is not None:
+        if prior_doc.get("carbon_model_version") != ds.model_version:
+            raise SystemExit(f"Prior is for carbon model {prior_doc.get('carbon_model_version')}, data is {ds.model_version}")
+        if cfg.prior_strength < 0:
+            raise SystemExit("--prior-strength cannot be negative")
+        if cfg.bootstrap < 20:
+            raise SystemExit("--prior needs at least 20 bootstrap draws to weigh your data against the pool")
+        prior_groups = load_prior_groups(prior_doc, self_id)
+        for g in ds.targets:
+            if g not in prior_groups:
+                continue
+            s2 = effective_noise(ds, own[g][2]["G"], own[g][1], own_draws[g]["beta"])
+            if s2 is None:
+                log.warning("No well-identified service in %s; prior not applied there", g)
+                continue
+            priors[g] = prior_arrays(ds, prior_groups[g], s2, cfg.prior_strength)
+        log.info("Refitting with the pooled prior on %s", ", ".join(priors) or "nothing")
+        fits = {g: fit_group(ds, y, w, full, cfg, priors.get(g)) for g, y in ds.targets.items()}
+        cv = cross_validate(ds, cfg, w, priors)
+        draws = bootstrap(ds, cfg, w, priors) if cfg.bootstrap > 0 else {}
+
+    cal = calibration(ds, fits)
+
+    coef_rows, region_rows = [], []
+    fstats = ds.feature_stats.set_index("feature")
+    region_spend = pd.Series(ds.row_spend).groupby(ds.ridx).sum()
+    for g, (alpha, beta, _) in fits.items():
+        bd = draws.get(g, {}).get("beta")
+        ad = draws.get(g, {}).get("alpha")
+        for j, f in enumerate(ds.features):
+            lo, hi = np.nanpercentile(bd[:, j], [5, 95]) if bd is not None else (np.nan, np.nan)
+            coef_rows.append({
+                "scope_group": g, "feature": f, "bucket": ds.feature_bucket[j],
+                "beta_kg_per_usd": beta[j], "ci5": lo, "ci95": hi,
+                "low_confidence": bool(np.isfinite(hi) and (hi - lo) > max(beta[j], 1e-12)),
+                "in_prior": bool(g in priors and priors[g]["mB"][j]),
+                "spend_usd": fstats.loc[f, "spend_usd"], "share_of_bucket": fstats.loc[f, "share_of_bucket"],
+                "n_accounts": int(fstats.loc[f, "n_accounts"]),
+            })
+        for r, name in enumerate(ds.regions):
+            ok = ad is not None and np.isfinite(ad[:, r]).any()
+            lo, hi = np.nanpercentile(ad[:, r], [5, 95]) if ok else (np.nan, np.nan)
+            region_rows.append({
+                "scope_group": g, "region": name, "alpha": alpha[r], "ci5": lo, "ci95": hi,
+                "spend_usd": float(region_spend.get(r, 0.0)), "n_accounts": int(ds.region_accounts.get(name, 0)),
+            })
+    coefs = pd.DataFrame(coef_rows)
+    coefs.to_csv(out_dir / "coefficients.csv", index=False)
+    pd.DataFrame(region_rows).to_csv(out_dir / "regions.csv", index=False)
+
+    inten = []  # kgCO2e per list-price USD, Region x service
+    for r, name in enumerate(ds.regions):
+        for j, f in enumerate(ds.features):
+            row = {"region": name, "feature": f, "bucket": ds.feature_bucket[j]}
+            for g, (alpha, beta, _) in fits.items():
+                row[f"{g}_kg_per_usd"] = (alpha[r] if np.isfinite(alpha[r]) else 1.0) * beta[j]
+            row["total_kg_per_usd"] = sum(row[f"{g}_kg_per_usd"] for g in fits)
+            inten.append(row)
+    pd.DataFrame(inten).to_csv(out_dir / "intensity.csv", index=False)
+
+    low_conf = sorted(set(coefs.loc[coefs["low_confidence"], "feature"]))
+    total_cv = cv.get("total_lbm", {})
+    improvement = total_cv.get("improvement", np.nan)
+    verdict = {
+        "improvement_vs_baseline": _num(improvement),
+        "passes_improvement": bool(np.isfinite(improvement) and improvement >= cfg.min_improvement),
+        "calibration_wape": {k: _num(v) for k, v in cal.items()},
+        "passes_calibration": all(v <= cfg.max_calibration_wape for v in cal.values()),
+        "low_confidence_features": low_conf,
+    }
+    validation = {
+        "cross_validation": {g: {k: _num(v) for k, v in d.items()} for g, d in cv_own.items()},
+        "acceptance": verdict,
+        "data": ds.info,
+    }
+    if priors:
+        validation["cross_validation_with_prior"] = {g: {k: _num(v) for k, v in d.items()} for g, d in cv.items()}
+        wo, wp = cv_own["total_lbm"]["other_wape_model"], cv["total_lbm"]["other_wape_model"]
+        validation["prior_gain"] = _num(1 - wp / wo) if wo else None
+    (out_dir / "validation.json").write_text(json.dumps(validation, indent=2))
+
+    groups = {}
+    for g, (alpha, beta, res) in fits.items():
+        groups[g] = _group_json(alpha, beta, draws.get(g, {}))
+        if g in priors:  # pooled values for services and Regions this company has no data on
+            pg = prior_groups[g]
+            groups[g]["prior_only_services"] = {
+                s: {"beta": float(np.exp(e["log_beta"] + res["o"] + (res["u"] if e.get("global_only") else 0.0))),
+                    "log_sd": float(math.hypot(e["se"], e["tau"])), "global_only": bool(e.get("global_only", False))}
+                for s, e in pg.get("services", {}).items() if s not in ds.features
+            }
+            groups[g]["prior_only_regions"] = {
+                r: {"alpha": float(np.exp(e["log_alpha"] + res["u"])), "log_sd": float(math.hypot(e["se"], e["tau"]))}
+                for r, e in pg.get("regions", {}).items() if r not in ds.regions and r != "global"
+            }
+    model = {
+        "script_version": SCRIPT_VERSION,
+        "carbon_model_version": ds.model_version,
+        "price_basis": ds.price_basis,
+        "window": [ds.months[0], ds.months[-1]],
+        "months": len(ds.months),
+        "accounts": ds.info["accounts"],
+        "features": ds.features,
+        "feature_bucket": dict(zip(ds.features, ds.feature_bucket)),
+        "feature_accounts": {f: int(fstats.loc[f, "n_accounts"]) for f in ds.features},
+        "feature_global_only": dict(zip(ds.features, map(bool, ds.feature_global))),
+        "regions": ds.regions,
+        "region_accounts": {r: int(n) for r, n in ds.region_accounts.items()},
+        "low_confidence_features": low_conf,
+        "holdout_wape_own": {"model": _num(cv_own["total_lbm"]["other_wape_model"]),
+                             "baseline": _num(cv_own["total_lbm"]["other_wape_baseline"])},
+        "settings": asdict(cfg),
+        "prior": None if not priors else {"contributors": len(prior_doc.get("contributors", [])), "self": self_id,
+                                          "groups": sorted(priors)},
+        "groups": groups,
+        "groups_own": {g: _group_json(a, b, own_draws.get(g, {})) for g, (a, b, _) in own.items()} if priors else None,
+    }
+    (out_dir / "model.json").write_text(json.dumps(model))
+    return validation
+
+
+def print_summary(ds: Dataset, validation: dict, cfg: Settings):
+    pct = lambda x: "n/a" if x is None else f"{100 * x:.1f}%"
+    ok = lambda b: "PASS" if b else "FAIL"
+    cv = validation["cross_validation"].get("total_lbm", {})
+    acc = validation["acceptance"]
+    print(f"\nWindow {ds.months[0]} to {ds.months[-1]}, carbon model {ds.model_version}, price basis {ds.price_basis}: "
+          f"{ds.info['accounts']} accounts, {ds.info['regions']} Regions, {len(ds.features)} services, {ds.info['rows_used']} rows")
+    print(f"Emissions without matching spend: {pct(ds.info['kg_without_spend'] / max(ds.info['kg_total'], 1e-12))} of the total")
+    print(f"Holdout WAPE, Other bucket, total LBM: model {pct(cv.get('other_wape_model'))} "
+          f"vs baseline {pct(cv.get('other_wape_baseline'))}")
+    if "cross_validation_with_prior" in validation:
+        cp = validation["cross_validation_with_prior"]["total_lbm"]
+        print(f"  with the pooled prior: {pct(cp.get('other_wape_model'))} ({pct(validation.get('prior_gain'))} lower)")
+    print(f"Improvement on the baseline: {pct(acc['improvement_vs_baseline'])} [{ok(acc['passes_improvement'])}, "
+          f"target {pct(cfg.min_improvement)}]")
+    for b, v in acc["calibration_wape"].items():
+        print(f"{b} in-sample WAPE: {pct(v)} [{ok(v is not None and v <= cfg.max_calibration_wape)}, "
+              f"target under {pct(cfg.max_calibration_wape)}]")
+    if acc["low_confidence_features"]:
+        print("Low-confidence services: " + ", ".join(acc["low_confidence_features"]))
+
+
+# ---------------------------------------------------------------------------
+# Predict command
+# ---------------------------------------------------------------------------
+
+def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
+    """project columns: region, service (AWS product code), monthly_spend_usd (list price)."""
+    feats = {f: i for i, f in enumerate(model["features"])}
+    regs = {r: i for i, r in enumerate(model["regions"])}
+    low_conf = set(model.get("low_confidence_features", []))
+    rng = np.random.default_rng(0)
+    warned, rows = set(), []
+
+    def warn(msg):
+        if msg not in warned:
+            warned.add(msg)
+            log.warning(msg)
+
+    for _, line in project.iterrows():
+        region, service = norm_region(line["region"]), str(line["service"]).strip()
+        spend = float(line["monthly_spend_usd"])
+        bucket = bucket_of(service)
+        row = {"region": region, "service": service, "monthly_spend_usd": spend}
+        totals, source = None, ""
+        for g, p in model["groups"].items():
+            nd = len(p["beta_draws"])
+            if service in feats:
+                j = feats[service]
+                b = p["beta"][j]
+                bd = np.array([d[j] for d in p["beta_draws"]], float)
+                source = "own"
+            elif service in p.get("prior_only_services", {}):
+                q = p["prior_only_services"][service]
+                b, bd = q["beta"], q["beta"] * np.exp(rng.normal(0, q["log_sd"], nd))
+                source = "pooled"
+                warn(f"'{service}': no data of your own, using the pooled coefficient")
+            elif bucket == "Other" and LONG_TAIL in feats:
+                j = feats[LONG_TAIL]
+                b = p["beta"][j]
+                bd = np.array([d[j] for d in p["beta_draws"]], float)
+                source = "long tail"
+                warn(f"'{service}' has no coefficient of its own; using {LONG_TAIL}")
+            else:
+                known = [f for f in model["features"] if model["feature_bucket"][f] == bucket]
+                raise SystemExit(f"Unknown service '{service}' for bucket {bucket}; use one of {known}")
+            r = regs.get(region)
+            if r is not None and p["alpha"][r] is not None:
+                a = p["alpha"][r]
+                ad = np.array([(d[r] if d[r] is not None else a) for d in p["alpha_draws"]], float)
+            elif region in p.get("prior_only_regions", {}):
+                q = p["prior_only_regions"][region]
+                a, ad = q["alpha"], q["alpha"] * np.exp(rng.normal(0, q["log_sd"], nd))
+                warn(f"Region '{region}': no data of your own, using the pooled multiplier")
+            else:
+                a, ad = 1.0, np.ones(nd)
+                warn(f"Region '{region}' not in the model; using the average Region (alpha = 1)")
+            row[f"{g}_kg"] = a * b * spend
+            if nd:
+                totals = ad * bd * spend if totals is None else totals + ad * bd * spend
+        row["total_kg"] = sum(row[f"{g}_kg"] for g in model["groups"])
+        row["source"] = source
+        row["low_confidence"] = service in low_conf
+        row["_draws"] = totals
+        rows.append(row)
+
+    out = pd.DataFrame(rows)
+    bands = np.array([np.percentile(d, [5, 95]) if d is not None else (np.nan, np.nan) for d in out["_draws"]], float)
+    out["total_kg_p5"], out["total_kg_p95"] = bands[:, 0], bands[:, 1]
+    total = {"region": "TOTAL", "service": "", "monthly_spend_usd": out["monthly_spend_usd"].sum(), "source": ""}
+    for col in [c for c in out.columns if c.endswith("_kg")]:
+        total[col] = out[col].sum()
+    draws = [d for d in out["_draws"] if d is not None]
+    if draws and len(draws) == len(out):
+        total["total_kg_p5"], total["total_kg_p95"] = np.percentile(np.sum(draws, axis=0), [5, 95])
+    total["low_confidence"] = bool(out["low_confidence"].any())
+    return pd.concat([out.drop(columns="_draws"), pd.DataFrame([total])], ignore_index=True)
+
+
+# ---------------------------------------------------------------------------
+# Export and validate (contribution files)
+# ---------------------------------------------------------------------------
+
+def export_contribution(model: dict, contributor: str) -> dict:
+    """Coefficients on the log scale with standard errors. No spend, no account ids."""
+    if model.get("price_basis") != "list":
+        raise SystemExit("Only models fitted on public list prices (FOCUS ListCost) can be exported.")
+    if not CONTRIBUTOR_RE.match(contributor):
+        raise SystemExit("Contributor id: 3-40 characters, lower-case letters, digits and hyphens.")
+    groups = model.get("groups_own") or model["groups"]  # never export prior-informed values
+    out = {}
+    for g, p in groups.items():
+        A = np.array([[np.nan if v is None else v for v in row] for row in p["alpha_draws"]], float)
+        Bd = np.array(p["beta_draws"], float)
+        if len(Bd) < MIN_EXPORT_DRAWS:
+            raise SystemExit(f"Export needs at least {MIN_EXPORT_DRAWS} bootstrap draws; refit with --bootstrap 50")
+
+        def entry(point, d, n_accounts):
+            d = d[np.isfinite(d)]
+            if point is None or point <= 0 or n_accounts < MIN_EXPORT_ACCOUNTS:
+                return None
+            if len(d) < 0.8 * len(Bd) or (d <= 0).mean() > 0.05:
+                return None  # not identified in enough bootstrap samples
+            se = float(np.std(np.log(d[d > 0]), ddof=1))
+            return round(float(np.log(point)), 6), round(max(se, SE_FLOOR), 6), account_band(n_accounts)
+
+        regions, services = {}, {}
+        for r, name in enumerate(model["regions"]):
+            if name == "global":  # fixed at 1 by construction: nothing to share
+                continue
+            e = entry(p["alpha"][r], A[:, r], model["region_accounts"].get(name, 0))
+            if e:
+                regions[name] = {"log_alpha": e[0], "se": e[1], "accounts": e[2]}
+        for j, f in enumerate(model["features"]):
+            if f == LONG_TAIL:
+                continue
+            e = entry(p["beta"][j], Bd[:, j], model["feature_accounts"].get(f, 0))
+            if e:
+                services[f] = {"log_beta": e[0], "se": e[1], "accounts": e[2]}
+                if model.get("feature_global_only", {}).get(f):
+                    services[f]["global_only"] = True
+        out[g] = {"regions": regions, "services": services}
+    hw = model.get("holdout_wape_own", {})
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "script_version": SCRIPT_VERSION,
+        "contributor": contributor,
+        "carbon_model_version": model["carbon_model_version"],
+        "window": {"start": model["window"][0], "end": model["window"][1], "months": model["months"]},
+        "price_basis": "list",
+        "accounts": account_band(model["accounts"]),
+        "holdout_wape": {k: (None if hw.get(k) is None else round(hw[k], 4)) for k in ("model", "baseline")},
+        "scope_groups": out,
+    }
+
+
+def _check_entry(errs, where, e, value_key, lo, hi, optional=()):
+    if not isinstance(e, dict) or not {value_key, "se", "accounts"} <= set(e) <= {value_key, "se", "accounts", *optional}:
+        errs.append(f"{where}: needs {value_key}, se, accounts" + (f" (optional: {', '.join(optional)})" if optional else ""))
+        return
+    for opt in optional:
+        if opt in e and not isinstance(e[opt], bool):
+            errs.append(f"{where}: {opt} must be true or false")
+    v, se = e.get(value_key), e.get("se")
+    if not isinstance(v, (int, float)) or not math.isfinite(v) or not lo <= v <= hi:
+        errs.append(f"{where}: {value_key} must be a number in [{lo}, {hi}]")
+    if not isinstance(se, (int, float)) or not math.isfinite(se) or not 0 < se <= 5:
+        errs.append(f"{where}: se must be in (0, 5]")
+    if e.get("accounts") not in {b for _, b in ACCOUNT_BANDS}:
+        errs.append(f"{where}: unknown accounts band {e.get('accounts')!r}")
+
+
+def validate_contribution(path: Path) -> list[str]:
+    """Protocol checks; also checks the JSON schema when the jsonschema package is installed."""
+    errs = []
+    try:
+        doc = json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError) as err:
+        return [f"cannot read JSON: {err}"]
+    schema_path = Path(__file__).resolve().parent / "schema" / "contribution.schema.json"
+    try:
+        import jsonschema
+
+        validator = jsonschema.Draft202012Validator(json.loads(schema_path.read_text()))
+        errs += [f"schema: {e.message} at /{'/'.join(map(str, e.absolute_path))}" for e in validator.iter_errors(doc)]
+    except ImportError:
+        pass
+    allowed = {"schema_version", "script_version", "contributor", "carbon_model_version", "window",
+               "price_basis", "accounts", "holdout_wape", "scope_groups"}
+    if not isinstance(doc, dict):
+        return errs + ["top level must be an object"]
+    extra = set(doc) - allowed
+    if extra:
+        errs.append(f"fields not allowed (contributions hold coefficients only): {sorted(extra)}")
+    if doc.get("schema_version") != SCHEMA_VERSION:
+        errs.append(f"schema_version must be {SCHEMA_VERSION}")
+    if doc.get("price_basis") != "list":
+        errs.append("price_basis must be 'list': only public list prices are accepted")
+    sv = str(doc.get("script_version", ""))
+    if sv.split(".")[:2] != SCRIPT_VERSION.split(".")[:2]:
+        errs.append(f"script_version {sv} is not compatible with {SCRIPT_VERSION}")
+    cid, ver = str(doc.get("contributor", "")), str(doc.get("carbon_model_version", ""))
+    if not CONTRIBUTOR_RE.match(cid):
+        errs.append("contributor id: 3-40 characters, lower-case letters, digits and hyphens")
+    if not VERSION_RE.match(ver):
+        errs.append("carbon_model_version must look like v3.0.1")
+    path = Path(path)
+    if path.stem != cid:
+        errs.append(f"file name must be {cid}.json")
+    if "contributions" in path.resolve().parts and path.parent.name != ver:
+        errs.append(f"file must sit in contributions/{ver}/")
+    win = doc.get("window", {})
+    if not isinstance(win, dict) or not isinstance(win.get("months"), int) or not 6 <= win["months"] <= 36:
+        errs.append("window.months must be an integer between 6 and 36")
+    groups = doc.get("scope_groups", {})
+    if not isinstance(groups, dict) or not groups:
+        errs.append("scope_groups must hold at least one group")
+        groups = {}
+    for g, grp in groups.items():
+        if g not in SCOPE_GROUP_NAMES:
+            errs.append(f"unknown scope group {g}")
+            continue
+        if not isinstance(grp, dict) or set(grp) != {"regions", "services"}:
+            errs.append(f"{g}: needs exactly regions and services")
+            continue
+        for r, e in grp["regions"].items():
+            if not REGION_RE.match(r) or r == "global":
+                errs.append(f"{g}: bad Region name {r!r}")
+            _check_entry(errs, f"{g}/regions/{r}", e, "log_alpha", -10, 10)
+        for s, e in grp["services"].items():
+            if s == LONG_TAIL or not SERVICE_RE.match(s):
+                errs.append(f"{g}: bad service name {s!r}")
+            _check_entry(errs, f"{g}/services/{s}", e, "log_beta", -20, 5, optional=("global_only",))
+    return sorted(set(errs))
+
+
+# ---------------------------------------------------------------------------
+# Combine (pooling)
+# ---------------------------------------------------------------------------
+
+def _mom_tau2(X, C, y, se2, is_r, key):
+    """Method-of-moments between-company variances that account for the fitted company terms.
+
+    Fit with fixed-effect weights, then match the weighted squared residuals to their expectation
+    E[w_i r_i^2] = sum_j w_i M_ij^2 (se2_j + tau2_j), M = I - hat matrix. Solves first for one
+    pooled spread for Regions and one for services, then per service, blended with the pooled
+    service spread as if it came from TAU_PSEUDO_COMPANIES more companies, and floored.
+    """
+    w = 1 / se2
+    Xw = X * w[:, None]
+    big = 1e4 * w.max()
+    N = Xw.T @ X + big * (C.T @ C)
+    Ninv = np.linalg.pinv(N)
+    H = X @ Ninv @ Xw.T
+    M = np.eye(len(y)) - H
+    r = M @ y
+    q = w * r ** 2
+    K = w[:, None] * M ** 2
+    base = K @ se2
+    ka, kb = K @ is_r.astype(float), K @ (~is_r).astype(float)
+    A = np.array([[ka[is_r].sum(), kb[is_r].sum()], [ka[~is_r].sum(), kb[~is_r].sum()]])
+    rhs = np.array([(q - base)[is_r].sum(), (q - base)[~is_r].sum()])
+    try:
+        ta2, tb2 = np.linalg.solve(A, rhs)
+    except np.linalg.LinAlgError:
+        ta2, tb2 = TAU_FLOOR_REGION ** 2, TAU_DEFAULT ** 2
+    ta2, tb2 = max(ta2, TAU_FLOOR_REGION ** 2), max(tb2, TAU_FLOOR_SERVICE ** 2)
+    per, m = {}, TAU_PSEUDO_COMPANIES
+    for svc in set(key[~is_r]):
+        rows = (~is_r) & (key == svc)
+        n = int(rows.sum())
+        if n < 2:
+            continue
+        ks = K @ rows.astype(float)
+        kss = ks[rows].sum()
+        if kss <= 0:
+            continue
+        rest = (q - base - ta2 * ka - tb2 * (kb - ks))[rows].sum()
+        t2 = max(0.0, rest / kss)
+        per[svc] = max(TAU_FLOOR_SERVICE ** 2, ((n - 1) * t2 + m * tb2) / (n - 1 + m))
+    return ta2, tb2, per
+
+
+def pool_group(obs_r, obs_s, companies):
+    """Random-effects pooling on the log scale.
+
+    Region rows:  log_alpha[k, r] = A[r] + u[k]
+    Service rows: log_beta[k, s]  = B[s] - u[k] + g[k]   (global-only services: B[s] + g[k])
+    u[k] absorbs each company's own normalization, g[k] its overall level (service mix, licenses).
+    Constraints sum(u) = sum(g) = 0 make A + B the intensity of an average company.
+    """
+    flags = {}
+    for o in obs_s:
+        flags.setdefault(o[1], []).append(bool(o[4]))
+    global_only = {s: sum(f) * 2 > len(f) for s, f in flags.items()}  # majority decides
+    dropped = [o for o in obs_s if bool(o[4]) != global_only[o[1]]]
+    if dropped:
+        log.warning("Dropped %d service rows whose global/regional kind disagrees with the other contributors", len(dropped))
+    obs_s = [o for o in obs_s if bool(o[4]) == global_only[o[1]]]
+    obs_r = [o for o in obs_r if o[1] != "global"]
+    regions = sorted({o[1] for o in obs_r})
+    services = sorted({o[1] for o in obs_s})
+    R, S, K = len(regions), len(services), len(companies)
+    ri = {r: i for i, r in enumerate(regions)}
+    si = {s: i for i, s in enumerate(services)}
+    P = R + S + 2 * K
+    rows, y, se2, kind, key = [], [], [], [], []
+    for k, r, v, e in obs_r:
+        x = np.zeros(P)
+        x[ri[r]], x[R + S + k] = 1, 1
+        rows.append(x), y.append(v), se2.append(max(e, SE_FLOOR) ** 2), kind.append("r"), key.append(r)
+    for k, s, v, e, _ in obs_s:
+        x = np.zeros(P)
+        x[R + si[s]], x[R + S + K + k] = 1, 1
+        if not global_only[s]:
+            x[R + S + k] = -1
+        rows.append(x), y.append(v), se2.append(max(e, SE_FLOOR) ** 2), kind.append("s"), key.append(s)
+    X, y, se2 = np.array(rows), np.array(y), np.array(se2)
+    is_r, key = np.array(kind) == "r", np.array(key)
+    C = np.zeros((2, P))
+    C[0, R + S:R + S + K] = 1
+    C[1, R + S + K:] = 1
+
+    def solve(var):
+        ws = 1 / np.sqrt(var)
+        A = np.vstack([X * ws[:, None], 1e4 * ws.max() * C])
+        b = np.concatenate([y * ws, np.zeros(2)])
+        theta = np.linalg.lstsq(A, b, rcond=None)[0]
+        return theta, np.linalg.pinv(A.T @ A)
+
+    if K < 2:
+        tr2, ts2, per = TAU_FLOOR_REGION ** 2, TAU_DEFAULT ** 2, {}
+    else:
+        tr2, ts2, per = _mom_tau2(X, C, y, se2, is_r, key)
+    tau_r = np.full(R, math.sqrt(tr2))
+    tau_s = np.array([math.sqrt(per.get(s, ts2)) for s in services])
+    var = se2 + np.array([tau_r[ri[k]] ** 2 if r else tau_s[si[k]] ** 2 for k, r in zip(key, is_r)])
+    theta, cov = solve(var)
+    sd = np.sqrt(np.maximum(np.diag(cov), 0))
+    n_r = {r: int((key[is_r] == r).sum()) for r in regions}
+    n_s = {s: int((key[~is_r] == s).sum()) for s in services}
+    return {
+        "regions": {r: {"log_alpha": round(float(theta[ri[r]]), 6), "se": round(float(sd[ri[r]]), 6),
+                        "tau": round(float(tau_r[ri[r]]), 6), "n": n_r[r]} for r in regions},
+        "services": {s: {"log_beta": round(float(theta[R + si[s]]), 6), "se": round(float(sd[R + si[s]]), 6),
+                         "tau": round(float(tau_s[si[s]]), 6), "n": n_s[s],
+                         **({"global_only": True} if global_only[s] else {})} for s in services},
+        "companies": {c: {"level": round(float(np.exp(theta[R + S + K + k])), 4)} for k, c in enumerate(companies)},
+    }
+
+
+def combine_contributions(docs: list[dict], exclude=()) -> dict:
+    docs = sorted((d for d in docs if d["contributor"] not in set(exclude)), key=lambda d: d["contributor"])
+    if not docs:
+        raise SystemExit("No contribution to combine.")
+    versions = {d["carbon_model_version"] for d in docs}
+    if len(versions) > 1:
+        raise SystemExit(f"Contributions mix carbon model versions {sorted(versions)}; combine one version at a time.")
+    ids = [d["contributor"] for d in docs]
+    if len(set(ids)) != len(ids):
+        raise SystemExit("Duplicate contributor ids.")
+    groups = sorted(set.intersection(*(set(d["scope_groups"]) for d in docs)))
+
+    def pool(keep_ids):
+        out = {}
+        for g in groups:
+            obs_r, obs_s = [], []
+            for k, cid in enumerate(keep_ids):
+                grp = next(d for d in docs if d["contributor"] == cid)["scope_groups"][g]
+                obs_r += [(k, r, e["log_alpha"], e["se"]) for r, e in grp["regions"].items()]
+                obs_s += [(k, s, e["log_beta"], e["se"], e.get("global_only", False)) for s, e in grp["services"].items()]
+            out[g] = pool_group(obs_r, obs_s, keep_ids)
+        return out
+
+    prior = {
+        "schema_version": SCHEMA_VERSION,
+        "script_version": SCRIPT_VERSION,
+        "carbon_model_version": versions.pop(),
+        "contributors": ids,
+        "windows": {d["contributor"]: [d["window"]["start"], d["window"]["end"]] for d in docs},
+        "scope_groups": pool(ids),
+        "leave_one_out": {},
+    }
+    if len(ids) > 1:
+        prior["leave_one_out"] = {
+            cid: {g: {k: v for k, v in grp.items() if k != "companies"} for g, grp in pool([i for i in ids if i != cid]).items()}
+            for cid in ids
+        }
+    return prior
+
+
+def _intensity_table(prior):
+    """Per service: kgCO2e per $1,000 of list-price spend in an average Region, summed over scope groups."""
+    rows = {}
+    for g, grp in prior["scope_groups"].items():
+        for s, e in grp["services"].items():
+            r = rows.setdefault(s, {"kg": 0.0, "n": 0, "tau": 0.0})
+            r["kg"] += 1000 * math.exp(e["log_beta"])
+            r["n"] = max(r["n"], e["n"])
+            r["tau"] = max(r["tau"], e["tau"])
+    return rows
+
+
+def prior_report(prior: dict) -> str:
+    lines = [f"# Pooled coefficients, AWS carbon model {prior['carbon_model_version']}", "",
+             f"{len(prior['contributors'])} contributors: {', '.join(prior['contributors'])}.", "",
+             "Intensities are for an average contributor in an average Region, location-based method, "
+             "all scopes. Spread is the typical difference between companies.", "",
+             "| Service | Companies | kgCO2e per $1,000 list price | Spread between companies |",
+             "| --- | --- | --- | --- |"]
+    for s, r in sorted(_intensity_table(prior).items(), key=lambda kv: -kv[1]["kg"]):
+        lines.append(f"| {s} | {r['n']} | {r['kg']:.2f} | ±{100 * (math.exp(r['tau']) - 1):.0f}% |")
+    for g, grp in prior["scope_groups"].items():
+        lines += ["", f"## Region multipliers, {g}", "", "| Region | Companies | Multiplier | 90% range |", "| --- | --- | --- | --- |"]
+        for r, e in sorted(grp["regions"].items(), key=lambda kv: kv[1]["log_alpha"]):
+            half = 1.645 * math.hypot(e["se"], e["tau"])
+            lines.append(f"| {r} | {e['n']} | {math.exp(e['log_alpha']):.2f} | "
+                         f"{math.exp(e['log_alpha'] - half):.2f} to {math.exp(e['log_alpha'] + half):.2f} |")
+    return "\n".join(lines) + "\n"
+
+
+def compare_priors(new: dict, old: dict, flag: float = 0.20) -> str:
+    """How much a change in contributions moves the pooled values, net of the common shift."""
+    lines = [f"### Effect on the pooled values ({len(old['contributors'])} -> {len(new['contributors'])} contributors)", ""]
+    flagged = []
+    for g in sorted(set(new["scope_groups"]) & set(old["scope_groups"])):
+        for part, key in (("services", "log_beta"), ("regions", "log_alpha")):
+            a, b = new["scope_groups"][g][part], old["scope_groups"][g][part]
+            common = sorted(set(a) & set(b))
+            if not common:
+                continue
+            d = np.array([a[x][key] - b[x][key] for x in common])
+            shift = float(np.median(d))
+            for x, dx in zip(common, d):
+                move = math.exp(dx - shift) - 1
+                if abs(move) > flag:
+                    flagged.append(f"| {g} | {part[:-1]} | {x} | {100 * move:+.0f}% |")
+            lines.append(f"- {g}, {part}: common shift {100 * (math.exp(shift) - 1):+.1f}%, "
+                         f"largest move {100 * (math.exp(float(np.max(np.abs(d - shift)))) - 1):.1f}%")
+            new_items = sorted(set(a) - set(b))
+            if new_items:
+                lines.append(f"  - newly covered: {', '.join(new_items)}")
+    if flagged:
+        lines += ["", f"**Moves above {100 * flag:.0f}%, review before merging:**", "",
+                  "| Scope group | Kind | Name | Move |", "| --- | --- | --- | --- |"] + flagged
+    else:
+        lines += ["", f"No pooled value moves by more than {100 * flag:.0f}%."]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Simulate
+# ---------------------------------------------------------------------------
+
+SIM_REGIONS = {  # region: (alpha scope 2, alpha scope 1+3), shared by every company (AWS-wide)
+    "eu-west-1": (1.30, 1.05), "eu-west-3": (0.20, 0.95), "eu-central-1": (1.45, 1.00), "eu-north-1": (0.10, 0.95),
+    "us-east-1": (1.35, 1.00), "us-west-2": (0.55, 1.00), "ap-south-1": (2.60, 1.10), "ap-southeast-2": (2.10, 1.05),
+}
+SIM_SERVICES = [  # product code, beta scope 2, beta scope 1+3, share of accounts, mean monthly USD, global?, rare?
+    ("AmazonEC2", 0.050, 0.027, 0.95, 10500, False, False),
+    ("AmazonS3", 0.015, 0.012, 0.90, 1500, False, False),
+    ("AmazonCloudFront", 0.010, 0.006, 0.25, 400, True, False),
+    ("AmazonRDS", 0.045, 0.025, 0.60, 4000, False, False),
+    ("AWSBackup", 0.012, 0.010, 0.00, None, False, False),  # follows RDS
+    ("AmazonRedshift", 0.050, 0.028, 0.12, 6000, False, True),
+    ("AWSLambda", 0.020, 0.012, 0.50, 300, False, False),
+    ("AmazonDynamoDB", 0.018, 0.012, 0.40, 600, False, False),
+    ("AmazonSageMaker", 0.070, 0.040, 0.08, 5000, False, True),
+    ("AmazonES", 0.040, 0.022, 0.15, 1500, False, False),
+    ("AWSELB", 0.010, 0.008, 0.70, 400, False, False),
+    ("AmazonVPC", 0.005, 0.004, 0.80, 150, False, False),
+    ("AmazonCloudWatch", 0.006, 0.005, 0.90, 200, False, False),
+    ("AWSGlue", 0.030, 0.018, 0.12, 400, False, True),
+    ("awskms", 0.004, 0.003, 0.80, 30, False, False),
+    ("AmazonRoute53", 0.003, 0.003, 0.70, 40, True, False),
+    ("AWSQueueService", 0.010, 0.008, 0.30, 50, False, False),
+    ("AmazonBedrock", 0.080, 0.030, 0.10, 3000, False, True),
+]
+SIM_GROUPS = ("scope2_lbm", "scope1_3_lbm")
+
+
+def _sim_company(rng, cid, n_accounts, months, region_use, adoption, betas, noise):
+    rows = []
+    for a in range(n_accounts):
+        account = f"{cid:03d}{a:09d}"
+        size = rng.lognormal(0, 1.2)
+        used = [r for r, p in region_use.items() if rng.random() < p] or [max(region_use, key=region_use.get)]
+        services = [s for s in SIM_SERVICES if s[4] is not None and rng.random() < adoption[s[0]]]
+        backup_ratio = rng.lognormal(np.log(0.08), 0.4)
+        for m in months:
+            for region in used + ["global"]:
+                for code, _, _, _, mean, is_global, _ in services:
+                    if is_global != (region == "global"):
+                        continue
+                    x = mean * size * (1.0 if is_global else 1.0 / len(used)) * rng.lognormal(0, 0.15)
+                    rows.append((m, account, region, code, x))
+                    if code == "AmazonRDS":
+                        rows.append((m, account, region, "AWSBackup", x * backup_ratio * rng.lognormal(0, 0.1)))
+    spend = pd.DataFrame(rows, columns=["month", "account_id", "region", "service", "spend_usd"])
+    spend["bucket"] = spend["service"].map(bucket_of)
+    spend["price_basis"] = "list"
+    for i, g in enumerate(SIM_GROUPS):
+        alpha = {r: v[i] for r, v in SIM_REGIONS.items()} | {"global": 1.0}
+        spend[g] = spend["spend_usd"] * spend["service"].map(betas[g]) * spend["region"].map(alpha)
+    carbon = spend.groupby(KEYS, as_index=False)[list(SIM_GROUPS)].sum()
+    n = len(carbon)
+    carbon["scope2_lbm_kg"] = (carbon["scope2_lbm"] * rng.lognormal(0, noise, n)).round(3)  # 1 g resolution
+    s13 = carbon["scope1_3_lbm"] * rng.lognormal(0, noise, n)
+    carbon["scope1_kg"] = (s13 * 0.03).round(3)
+    carbon["scope3_lbm_kg"] = (s13 * 0.97).round(3)
+    carbon["total_lbm_kg"] = carbon[["scope1_kg", "scope2_lbm_kg", "scope3_lbm_kg"]].sum(axis=1).round(3)
+    carbon["model_version"] = "v3.0.1"
+    return spend.drop(columns=list(SIM_GROUPS)), carbon[["month", "account_id", "region", "bucket", "model_version"] + CARBON_COLS]
+
+
+def simulate(out_dir: Path, n_companies=1, n_accounts=500, n_months=12, seed=7, noise=0.10):
+    """One company: data in out_dir. Several: out_dir/company-01 ... with company-specific mixes."""
+    rng = np.random.default_rng(seed)
+    months = [str(p) for p in pd.period_range("2025-11", periods=n_months, freq="M")]
+    base_beta = {g: {s[0]: s[1 + i] for s in SIM_SERVICES} for i, g in enumerate(SIM_GROUPS)}
+    truth = {"alpha": {g: {r: v[i] for r, v in SIM_REGIONS.items()} | {"global": 1.0} for i, g in enumerate(SIM_GROUPS)},
+             "beta": base_beta, "companies": {}}
+    sizes = [n_accounts] if n_companies == 1 else np.geomspace(n_accounts, max(30, n_accounts // 15), n_companies).round().astype(int)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for k, size in enumerate(sizes):
+        cid = f"company-{k + 1:02d}"
+        if n_companies == 1:
+            level = 1.0
+            betas = base_beta
+            region_use = {"eu-west-1": 0.55, "eu-west-3": 0.45, "eu-central-1": 0.35, "us-east-1": 0.30, "ap-south-1": 0.12}
+            adoption = {s[0]: s[3] for s in SIM_SERVICES}
+        else:
+            level = float(np.exp(rng.normal(0, 0.08)))  # service mix, licenses: same AWS method, different $ per hardware
+            betas = {g: {s: b * level * float(np.exp(rng.normal(0, 0.10))) for s, b in base_beta[g].items()} for g in SIM_GROUPS}
+            picked = rng.choice(list(SIM_REGIONS), size=int(rng.integers(2, 6)), replace=False)
+            region_use = {str(r): float(rng.uniform(0.3, 0.8)) for r in picked}
+            adoption = {s[0]: (0.0 if s[6] and rng.random() > 0.5 else min(0.98, s[3] * float(rng.lognormal(0, 0.4))))
+                        for s in SIM_SERVICES}
+        spend, carbon = _sim_company(rng, k + 1, int(size), months, region_use, adoption, betas, noise)
+        d = out_dir if n_companies == 1 else out_dir / cid
+        d.mkdir(parents=True, exist_ok=True)
+        carbon.to_csv(d / "carbon.csv", index=False)
+        spend.to_csv(d / "spend.csv", index=False)
+        truth["companies"][cid] = {"level": level, "beta": betas, "regions": sorted(region_use), "accounts": int(size)}
+        log.info("Simulated %s: %d accounts, %d spend rows", cid, size, len(spend))
+    (out_dir / "truth.json").write_text(json.dumps(truth, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def _fit_settings(args) -> Settings:
+    cfg = Settings(**{k: getattr(args, k) for k in Settings.__dataclass_fields__})
+    cfg.months = cfg.months or None
+    return cfg
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version=SCRIPT_VERSION)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pp = sub.add_parser("pull", help="download carbon and list-price spend")
+    pp.add_argument("--start", required=True, help="first month, YYYY-MM")
+    pp.add_argument("--end", required=True, help="last month, YYYY-MM (inclusive)")
+    pp.add_argument("--focus-table", required=True, help="FOCUS table, e.g. catalog.schema.table")
+    pp.add_argument("--engine", choices=["databricks", "athena"], default="databricks")
+    pp.add_argument("--athena-database")
+    pp.add_argument("--athena-workgroup")
+    pp.add_argument("--athena-output", help="s3:// location for Athena results, if the workgroup has none")
+    pp.add_argument("--focus-where", help="extra SQL condition, e.g. to exclude AWS Marketplace products")
+    pp.add_argument("--out", default="data", type=Path)
+    pp.add_argument("--profile", help="AWS profile of the management (payer) account")
+    pp.add_argument("--skip-carbon", action="store_true", help="refresh spend only")
+
+    pf = sub.add_parser("fit", help="fit and validate the model")
+    pf.add_argument("--data", default="data", type=Path, help="folder holding carbon.csv and spend.csv")
+    pf.add_argument("--out", default="model", type=Path)
+    pf.add_argument("--prior", type=Path, help="pooled prior.json")
+    pf.add_argument("--self", dest="self_id", help="your contributor id, to leave your own data out of the prior")
+    d = Settings()
+    pf.add_argument("--model-version", help="carbon model version to train on (default: latest)")
+    pf.add_argument("--months", type=int, default=d.months, help="last N months used (0 = all)")
+    pf.add_argument("--coverage", type=float, default=d.coverage, help="minimum share of Other spend for an own coefficient")
+    pf.add_argument("--min-accounts", type=int, default=d.min_accounts)
+    pf.add_argument("--min-spend", type=float, default=d.min_spend, help="drop account-Region-months below this USD")
+    pf.add_argument("--ridge", type=float, default=d.ridge)
+    pf.add_argument("--alpha-shrink", type=float, default=d.alpha_shrink)
+    pf.add_argument("--weight-power", type=float, default=d.weight_power, help="0 = plain least squares, 1 = variance proportional to spend")
+    pf.add_argument("--folds", type=int, default=d.folds)
+    pf.add_argument("--bootstrap", type=int, default=d.bootstrap)
+    pf.add_argument("--seed", type=int, default=d.seed)
+    pf.add_argument("--min-improvement", type=float, default=d.min_improvement)
+    pf.add_argument("--max-calibration-wape", type=float, default=d.max_calibration_wape)
+    pf.add_argument("--prior-strength", type=float, default=d.prior_strength,
+                    help="weight of the pooled prior: 1 = as estimated, 0.5 = half, 0 = ignore")
+
+    pr = sub.add_parser("predict", help="estimate a project's monthly emissions")
+    pr.add_argument("--model", default="model/model.json", type=Path)
+    pr.add_argument("--project", required=True, type=Path, help="CSV with region, service, monthly_spend_usd")
+    pr.add_argument("--out", type=Path, help="write the estimate to this CSV")
+
+    pe = sub.add_parser("export", help="write the shareable contribution file")
+    pe.add_argument("--model", default="model/model.json", type=Path)
+    pe.add_argument("--contributor", required=True, help="pseudonymous id, e.g. acme-energy")
+    pe.add_argument("--out", type=Path, help="default: contributions/<model version>/<contributor>.json")
+
+    pv = sub.add_parser("validate", help="check contribution files against the protocol")
+    pv.add_argument("files", nargs="+", type=Path)
+
+    pc = sub.add_parser("combine", help="pool contribution files into a prior")
+    pc.add_argument("files", nargs="+", type=Path)
+    pc.add_argument("--exclude", nargs="*", default=[], help="contributor ids to leave out")
+    pc.add_argument("--out", default="prior.json", type=Path)
+    pc.add_argument("--report", type=Path, help="write a Markdown summary of the pooled values")
+    pc.add_argument("--compare", type=Path, help="earlier prior.json to compare against")
+    pc.add_argument("--summary", type=Path, help="write the comparison (or the report) as Markdown here")
+
+    ps = sub.add_parser("simulate", help="write synthetic data with known coefficients")
+    ps.add_argument("--out", default="data_sim", type=Path)
+    ps.add_argument("--companies", type=int, default=1)
+    ps.add_argument("--accounts", type=int, default=500, help="accounts of the largest company")
+    ps.add_argument("--months", type=int, default=12)
+    ps.add_argument("--seed", type=int, default=7)
+
+    args = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stderr)
+
+    if args.cmd == "pull":
+        args.out.mkdir(parents=True, exist_ok=True)
+        session = _session(args.profile) if (not args.skip_carbon or args.engine == "athena") else None
+        if not args.skip_carbon:
+            pull_carbon(session, args.start, args.end).to_csv(args.out / "carbon.csv", index=False)
+        athena = {"database": args.athena_database, "workgroup": args.athena_workgroup, "output": args.athena_output}
+        spend = pull_spend_focus(args.focus_table, args.start, args.end, args.engine, args.focus_where, session, athena)
+        spend.to_csv(args.out / "spend.csv", index=False)
+        log.info("Wrote %s", args.out)
+
+    elif args.cmd == "fit":
+        cfg = _fit_settings(args)
+        prior_doc = json.loads(args.prior.read_text()) if args.prior else None
+        keep = set()
+        if prior_doc:
+            for grp in load_prior_groups(prior_doc, args.self_id).values():
+                keep |= set(grp.get("services", {}))
+        ds = prepare(*load_csvs(args.data), cfg, keep_services=keep)
+        validation = run_fit(ds, cfg, args.out, prior_doc, args.self_id)
+        print_summary(ds, validation, cfg)
+        print(f"Model and reports written to {args.out}/")
+
+    elif args.cmd == "predict":
+        model = json.loads(args.model.read_text())
+        est = predict_project(model, pd.read_csv(args.project))
+        pd.set_option("display.width", 200)
+        print(est.round(2).to_string(index=False))
+        total = est.iloc[-1]
+        print(f"\nEstimated {total['total_kg'] / 1000:.2f} tCO2e per month, {12 * total['total_kg'] / 1000:.1f} tCO2e per year "
+              f"(location-based, carbon model {model['carbon_model_version']})")
+        if total.get("low_confidence"):
+            print("Warning: part of this estimate relies on low-confidence coefficients.")
+        if args.out:
+            est.to_csv(args.out, index=False)
+
+    elif args.cmd == "export":
+        doc = export_contribution(json.loads(args.model.read_text()), args.contributor)
+        out = args.out or Path("contributions") / doc["carbon_model_version"] / f"{args.contributor}.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+        n = sum(len(g["services"]) for g in doc["scope_groups"].values())
+        print(f"Wrote {out}: {n} service coefficients, no spend. Check it with: validate {out}")
+
+    elif args.cmd == "validate":
+        failed = 0
+        for f in args.files:
+            errs = validate_contribution(f)
+            if errs:
+                failed += 1
+                print(f"FAIL {f}")
+                for e in errs:
+                    print(f"  - {e}")
+            else:
+                print(f"OK   {f}")
+        sys.exit(1 if failed else 0)
+
+    elif args.cmd == "combine":
+        docs = [json.loads(f.read_text()) for f in args.files]
+        prior = combine_contributions(docs, args.exclude)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(prior, indent=2, sort_keys=True) + "\n")
+        report = prior_report(prior)
+        if args.report:
+            args.report.write_text(report)
+        if args.summary:
+            text = compare_priors(prior, json.loads(args.compare.read_text())) if args.compare else report
+            args.summary.write_text(text)
+        print(f"Pooled {len(prior['contributors'])} contributions into {args.out}")
+
+    elif args.cmd == "simulate":
+        simulate(args.out, args.companies, args.accounts, args.months, args.seed)
+
+
+if __name__ == "__main__":
+    main()

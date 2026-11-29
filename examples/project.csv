@@ -1,0 +1,9 @@
+region,service,monthly_spend_usd
+eu-west-3,AmazonEC2,15500
+eu-west-3,AmazonRDS,6000
+eu-west-3,AWSBackup,400
+eu-west-3,AmazonS3,1500
+eu-west-1,AmazonSageMaker,4000
+eu-west-1,AWSLambda,300
+eu-west-3,AmazonBedrock,800
+global,AmazonCloudFront,500

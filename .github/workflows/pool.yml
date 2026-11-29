@@ -1,0 +1,109 @@
+name: Pool
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest jsonschema
+      - run: pytest -q
+
+  check-contributions:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt jsonschema
+      - name: Use the target branch's validator, not the pull request's
+        run: git worktree add ../base "origin/${{ github.base_ref }}"
+      - name: Validate contributions and report their effect
+        env:
+          BASE: origin/${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git diff --name-only "$BASE...HEAD" > changed.txt
+          contribs=$(git diff --name-only --diff-filter=d "$BASE...HEAD" | grep -E '^contributions/[^/]+/[^/]+\.json$' || true)
+          touched=$(grep -E '^contributions/[^/]+/[^/]+\.json$' changed.txt || true)
+          others=$(grep -vE '^contributions/' changed.txt || true)
+          if [ -z "$touched" ]; then
+            echo "No contribution file changed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ -n "$others" ]; then
+            echo "::error::Keep contribution files and other changes in separate pull requests."
+            exit 1
+          fi
+          if [ -n "$contribs" ]; then
+            python ../base/aws_carbon_model.py validate $contribs
+          fi
+          for v in $(echo "$touched" | cut -d/ -f2 | sort -u); do
+            echo "## AWS carbon model $v" >> "$GITHUB_STEP_SUMMARY"
+            shopt -s nullglob
+            base_files=(../base/contributions/"$v"/*.json)
+            new_files=(contributions/"$v"/*.json)
+            shopt -u nullglob
+            if [ ${#new_files[@]} -eq 0 ]; then
+              echo "All contributions for $v removed." >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            if [ ${#base_files[@]} -gt 0 ]; then
+              python ../base/aws_carbon_model.py combine "${base_files[@]}" --out base_prior.json
+              python ../base/aws_carbon_model.py combine "${new_files[@]}" --out new_prior.json \
+                --compare base_prior.json --summary summary.md
+            else
+              python ../base/aws_carbon_model.py combine "${new_files[@]}" --out new_prior.json --summary summary.md
+            fi
+            cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          done
+
+  publish-pool:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Rebuild pooled priors
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for dir in contributions/*/; do
+            v=$(basename "$dir")
+            files=("$dir"*.json)
+            [ ${#files[@]} -eq 0 ] && continue
+            mkdir -p "pooled/$v"
+            python aws_carbon_model.py combine "${files[@]}" --out "pooled/$v/prior.json" --report "pooled/$v/report.md"
+          done
+      - name: Commit pooled files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pooled
+          if git diff --cached --quiet; then
+            echo "Pooled files unchanged."
+            exit 0
+          fi
+          git commit -m "Rebuild pooled priors"
+          git push
