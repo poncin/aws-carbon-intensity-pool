@@ -135,15 +135,17 @@ def test_predict_takes_instance_types_and_hours(data, tmp_path):
         m.predict_project(model, project.assign(instance=["m5.metal"] * 3))
 
 
-def test_diagnose_compares_dollars_and_hours(data):
-    carbon, spend = data
+def test_diagnose_scores_families_on_held_out_accounts():
+    logging.disable(logging.WARNING)
+    carbon, spend = make_data(kg_per_hour={"m5": 0.0020, "m7a": 0.0010})
     report = m.diagnose(carbon, spend, m.Settings(folds=3))
-    assert report.count("same, EC2 in normalized hours") >= 3
+    logging.disable(logging.NOTSET)
     assert "EC2 instances in normalized hours: 100% of their spend" in report
-    rows = {line[3:39].strip(): line for line in report.splitlines() if line.startswith("   same, EC2 in normalized")
-            or line.startswith("   shared multipliers, EC2 in dollars")}
-    ec2 = lambda label: float(rows[label][47:54].strip().rstrip("%"))
-    assert ec2("same, EC2 in normalized hours") < ec2("shared multipliers, EC2 in dollars")
+    rows = {line[3:39].strip(): line for line in report.splitlines()
+            if line.startswith(("   components, Other's own multipliers", "   same, families pulled to component"))}
+    ec2_out = lambda label: float(rows[label][54:63].strip().rstrip("%"))  # held-out EC2 column
+    assert ec2_out("same, families pulled to component") < 0.2 * ec2_out("components, Other's own multipliers")
+    assert "3b. EC2 by instance family" in report and "compute           AmazonEC2:m7a" in report
 
 
 def test_a_coefficient_per_family_when_carbon_per_hour_differs_between_families():
@@ -207,3 +209,32 @@ def test_holdout_reports_ec2_and_s3(data):
     ds = m.prepare(carbon, spend, cfg)
     cv = m.cross_validate(ds, cfg, m._weights(ds, cfg))["total_lbm"]
     assert 0 < cv["ec2_wape_holdout"] < 1 and 0 < cv["s3_wape_holdout"] < 0.1
+
+
+def test_check_shows_ec2_usage_types_of_chosen_accounts_offline(tmp_path, capsys):
+    ck = tmp_path / "checkpoint"
+    name = "Amazon Elastic Compute Cloud - Compute"
+    (ck / "usage_types").mkdir(parents=True)
+    (ck / "usage_types" / "eu-west-1.json").write_text(json.dumps(["EUW1-BoxUsage:u-6tb1.112xlarge", "EUW1-HostUsage:u-6tb1"]))
+    (ck / "usage_types" / "eu-west-3.json").write_text(json.dumps(["EUW3-BoxUsage:m5.xlarge"]))
+    (ck / "state.json").write_text(json.dumps({"params": {"start": "2026-01", "end": "2026-02"},
+                                               "discovery": {"services": [name, "Amazon S3"]}}))
+    pages = ck / "services" / m._slug(name) / "all"
+    pages.mkdir(parents=True)
+    pd.DataFrame([("2026-01-01", "000000001111", "EUW1-BoxUsage:u-6tb1.112xlarge", 744, 40000),
+                  ("2026-01-01", "000000002222", "EUW1-HostUsage:u-6tb1", 744, 40000),
+                  ("2026-01-01", "000000002222", "EUW3-BoxUsage:m5.xlarge", 100, 20),
+                  ("2026-01-01", "000000003333", "EUW3-BoxUsage:m5.xlarge", 50, 10)],
+                 columns=m.UNIT_COLS).to_csv(pages / "p00000.csv.gz", index=False)
+    carbon = pd.DataFrame({"month": ["2026-01-01"] * 3, "account_id": ["000000001111", "000000002222", "000000003333"],
+                           "region": ["eu-west-1"] * 3, "bucket": ["EC2"] * 3, "model_version": ["v3.0.1"] * 3,
+                           "total_lbm_kg": [9000.0, 2000.0, 5.0], "scope2_lbm_kg": [5000.0, 1000.0, 3.0],
+                           "scope1_kg": [0.0] * 3, "scope3_lbm_kg": [4000.0, 1000.0, 2.0]})
+    carbon.to_csv(tmp_path / "carbon.csv", index=False)
+    m.main(["check", "--data", str(tmp_path), "--offline", "--accounts", "1111", "2222", "9999"])
+    out = capsys.readouterr().out
+    assert "...1111  EC2 tCO2e by Region: eu-west-1 9.0 (scope 2 5.0)" in out
+    assert "EUW1-BoxUsage:u-6tb1.112xlarge" in out and "667 k normalized" in out  # 744 h x 896
+    assert "EUW1-HostUsage:u-6tb1" in out and "host" in out
+    assert "eu-west-3      EUW3-BoxUsage:m5.xlarge" in out and "3333" not in out  # only the chosen accounts
+    assert "9999: no matching account ids" in out

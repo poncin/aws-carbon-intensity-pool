@@ -67,7 +67,7 @@ y_{a,r,m,b} = \alpha_r \sum_{s \in S_b \setminus U} \beta_s \, x_{a,r,m,s} \;+\;
 | y | Reported emissions for account a, Region r, month m, bucket b | kgCO2e |
 | x | List-price spend on feature s (a service, or a component of EC2 or S3); with `--ec2-unit hours`, EC2 instances in normalized instance-hours valued at the average list price per normalized hour of the Region and feature | USD |
 | β_s | Intensity of feature s in an average Region (estimated) | kgCO2e per USD |
-| α_r | Region multiplier: grid intensity, data-centre efficiency, Region price level (estimated) | none, spend-weighted mean 1 |
+| α_r | Region multiplier: grid intensity, data-centre efficiency, Region price level (estimated); the Other bucket's rows use their own (r@Other) | none, spend-weighted mean 1 |
 | S_b | Features feeding bucket b | — |
 | U | Features without a Region multiplier: global services, and Bedrock, which has a coefficient per Region instead | — |
 
@@ -83,7 +83,7 @@ Key design choices:
 
 1. **A pooled regression, not one per account.** All accounts share the same coefficients, which gives thousands of equations per month for a few dozen unknowns.
 2. **Two scope groups, fitted separately**: Scope 2 LBM, and Scope 1 + Scope 3 LBM, each with its own α and β.
-3. **One multiplier per Region for every bucket, fitted on every row.** A separate set of multipliers for the Other bucket (`--split-alpha`), or multipliers fitted on EC2 and S3 rows only, were compared on real data; once Bedrock had a coefficient per Region, the shared set did as well or better and is physically interpretable.
+3. **Region multipliers from EC2 and S3; the Other bucket gets its own.** EC2 and S3 carbon is reported where the usage runs, so their rows measure each Region cleanly; their multipliers are the grid (Paris 0.42, São Paulo 0.17, Singapore 1.8). The Other bucket carries twice EC2's carbon and varies between Regions for reasons beyond the grid (fleet allocation, shared services), so a single set fitted on every row bends towards Other and away from EC2: on the real estate, held-out EC2 error was 27–30% with one shared set against 22–26% with multipliers from EC2 and S3, the Other bucket fitting as well or better with its own (`eu-west-1@Other`, normalized separately). `--shared-alpha --alpha-buckets all` restores one set.
 4. **EC2 instances in dollars by default, in normalized hours as an option.** AWS allocates a rack's EC2 carbon by normalized instance-hours, so two accounts running the same hours on families that cost differently should carry the same carbon. `--ec2-unit hours` normalizes each instance-hour by size (large 4, xlarge 8, 24xlarge 192) and values it at the average list price per normalized hour of its Region and feature: each Region's feature keeps its total spend, so β stays in kg per dollar and α keeps the Region's price level, as for every other bucket. With pure hours instead, the EC2 rows would need multipliers of their own. On the real estate, hours did no better than dollars (22% against 21%), so dollars stay the default. `--ec2-split family` gives each large instance family a coefficient of its own, which captures carbon per hour differing between families, whatever the unit. Each family is pulled towards its component's spend-weighted average by a prior of relative spread `--family-spread` (0.5), weighed against the fit's own residual noise inflated by the rows per account: a family measured on hundreds of accounts barely moves, one seen in a dozen leans on its siblings.
 5. **Bedrock per Region, without multiplier.** On real data its carbon per AWS-billed dollar differed 20-fold between Ireland and Frankfurt, far beyond any grid difference; a single coefficient times a multiplier forced the multipliers of whole Regions out of shape.
 6. **Scale fixed by normalization.** α × β can be rescaled freely, so α is normalized to a spend-weighted mean of 1 over real Regions.
@@ -157,8 +157,8 @@ The model is worth using only if it predicts unseen accounts' Other emissions cl
 | Criterion | Threshold | Real estate, 12 months |
 | --- | --- | --- |
 | Other bucket WAPE vs baseline | At least 20% lower | 22% against 85%: 74% lower, **met** |
-| S3 in-sample WAPE | Under 10% | 8%, **met** |
-| EC2 in-sample WAPE | Under 10% | 21% by component, 22% in normalized hours, 12% by instance family: not met; held-out EC2 now measured too |
+| S3 in-sample WAPE | Under 10% | 9%, **met** |
+| EC2 in-sample WAPE | Under 10% | 19%, 22% on held-out accounts: not met |
 | Service flagged low confidence | 90% interval wider than the estimate | KMS, GuardDuty, Config and Route 53 among others |
 
 Services flagged low confidence still get a coefficient; project estimates that rely on them carry a warning. A failing check does not block export.
@@ -179,14 +179,14 @@ One company: several hundred accounts across about 30 Regions, 12 months, carbon
 - **Bedrock is an allocation effect.** AWS-billed Bedrock carries 32.6 kg/$ in Ireland and 1.5 in Frankfurt; Marketplace-billed models carry none. 32 kg would take about 100 kWh of electricity, while a dollar of GPU time buys well under one kWh. The figures fit AWS spreading each Region's Bedrock fleet emissions, Marketplace-billed inference included, over that Region's AWS-billed Bedrock revenue. It is a third of the estate's Other carbon on a fraction of a percent of its spend, and likely why Other's carbon per dollar rose from about 0.07 to 0.10–0.17 during 2026.
 - **Region multipliers follow the grid.** Scope 2: Canada 0.01, Stockholm 0.02, São Paulo 0.15, Oregon 0.32, Paris 0.43, Ireland and Frankfurt about 1, Sydney 1.9, Mumbai 2.9, Cape Town 3.4. Scope 1 + 3 stays near 1 where real workloads run. N. Virginia (low on both scopes), Bahrain (about 19) and Regions running only landing-zone services are exceptions.
 
-The path from a 125% held-out error on whole services to 22%: EC2 and S3 components, Bedrock kept out of the long tail, Marketplace-billed models in the pull, Bedrock per Region, and a 0.3% long-tail threshold instead of 1%. Fitting the Other bucket on account-month totals, and separate multipliers for Other, were tried and dropped.
+The path from a 125% held-out error on whole services to 22%: EC2 and S3 components, Bedrock kept out of the long tail, Marketplace-billed models in the pull, Bedrock per Region, and a 0.3% long-tail threshold instead of 1%. Fitting the Other bucket on account-month totals was tried and dropped. Separate multipliers for Other, first dropped when they were fitted together with EC2's, came back once EC2 and S3 had multipliers of their own: they took held-out EC2 from 27% to 22%.
 
 ## Limitations
 
 The model reproduces AWS's allocation, so it is reliable for workloads that resemble the training estate and weak for those that do not.
 
 - **It emulates an allocation, not physics.** The coefficients learn AWS's allocation, artifacts included; Bedrock's is the largest found so far, and AWS may change it.
-- **EC2 needs instance families.** By component, EC2 stays near 20% in dollars or in normalized hours. A coefficient per family brings it to 12% in-sample, so carbon per hour differs between families; freely fitted, sparse families get coefficients that are not credible alone, hence the pull towards their component. The largest remaining misses are accounts dominated by high-memory hosts, whose u- families are each too rare for a coefficient of their own.
+- **EC2 is fitted best with multipliers of its own.** On held-out accounts, EC2's error is 27–30% with multipliers shared with the Other bucket, 29–30% in normalized hours, 24–28% with a coefficient per instance family (12–14% in-sample: partly overfitting), and 22–26% with Region multipliers fitted on EC2 and S3 alone, the default since. The largest remaining misses are accounts running high-memory hosts: three with the same $280k of them carry 5, 8 and 20 t.
 - **Bedrock in a Region without its own coefficient cannot be predicted.** The estimate spans the company's Regions, from about 1.5 to about 33 kg/$ on the real estate.
 - **Sparse services are poorly constrained.** A service few accounts use, or with little spend, gets a wide interval, and a project dominated by such services gets a wide estimate. In simulation, services of $30 to $200 a month stay off by a factor of 1.5 to 4, with or without the pool.
 - **Co-occurring services share credit.** Services that always appear together can trade intensity; their combined estimate is stable even when the split is not.
@@ -246,7 +246,7 @@ On a simulated estate where EC2 carbon follows normalized hours and two families
 
 ## Roadmap
 
-1. **EC2 below 10%.** Normalized hours were tried and did not help; a coefficient per instance family took EC2 from 21% to 12% in-sample. Next: confirm it on held-out accounts, with and without the pull towards the component, and make it the default if it holds; then look at the high-memory accounts.
+1. **EC2 below 10%.** Tried: normalized hours (no gain), a coefficient per instance family (in-sample gain, little held out), multipliers from EC2 and S3 alone (the default now, 22% held out). Next: the high-memory accounts, whose carbon differs four-fold for the same spend (`check --offline --accounts`); then families on top of the new multipliers.
 2. **Bedrock with AWS.** Ask AWS to confirm how Bedrock emissions are allocated between Regions and between AWS- and Marketplace-billed usage.
 3. **First contribution.** Export the first company's coefficients once publication is approved.
 4. **Recruit contributors.** Invite companies with large AWS estates to fit on their own data and open pull requests; around ten makes the pool pay off on rare services.

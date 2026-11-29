@@ -1171,6 +1171,72 @@ def check_pull(session, data_dir: Path, accounts=()) -> str:
     return "\n".join(lines)
 
 
+def ec2_usage_detail(data_dir: Path, accounts) -> str:
+    """For chosen accounts, from the saved pull only (no AWS request): EC2 carbon by Region and month next to the
+    instance usage types they ran, with hours and normalized hours. Shows whether accounts with the same spend
+    differ by Region, by dedicated hosts against instances, or by nothing in their bill."""
+    ck_dir = data_dir / "checkpoint"
+    state = json.loads((ck_dir / "state.json").read_text())
+    seen = {}
+    for f in (ck_dir / "usage_types").glob("*.json"):
+        for ut in json.loads(f.read_text()):
+            seen.setdefault(ut, set()).add("global" if f.stem == "none" else f.stem)
+    carbon = pd.read_csv(data_file(data_dir, "carbon.csv"), dtype={"account_id": str, "month": str})
+    carbon["account_id"] = carbon["account_id"].str.zfill(12)
+    carbon = carbon[carbon["bucket"] == "EC2"]
+    ids = sorted(set(carbon["account_id"]))
+    chosen = {want: [i for i in ids if i.endswith(str(want))] for want in accounts}
+    wanted = {m_[0] for m_ in chosen.values() if len(m_) == 1}
+
+    def read(folder):  # the chosen accounts' rows only, before any text conversion
+        d = _read_unit(folder)
+        d = d[d["account_id"].astype(str).str.zfill(12).isin(wanted).to_numpy()]
+        return d.astype({"usage_type": str, "account_id": str, "month": str})
+
+    parts = []
+    for name in state["discovery"]["services"]:
+        if not re.search(r"Elastic Compute Cloud", name):
+            continue
+        folder = ck_dir / "services" / _slug(name)
+        if not (folder / "all").exists():
+            continue
+        main = read(folder / "all")
+        main = main[main["usage_type"].map(lambda u: len(seen.get(u, ())) <= 1).to_numpy(bool)]
+        parts.append(main.assign(region=main["usage_type"].map(lambda u: min(seen.get(u, {"global"})))))
+        for sub in sorted(folder.glob("region-*")):
+            parts.append(read(sub).assign(region=sub.name[len("region-"):]))
+    usage = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=UNIT_COLS + ["region"])
+    usage["account_id"] = usage["account_id"].str.zfill(12)
+    inst = usage["usage_type"].map(lambda u: bool(INSTANCE_HOURS_RE.match(u) or HOST_USAGE_RE.match(u)))
+    usage = usage[inst.to_numpy(bool)].copy()
+    sizes = usage["usage_type"].map(lambda u: size_factor(INSTANCE_HOURS_RE.match(u)["size"])
+                                    if INSTANCE_HOURS_RE.match(u) else None)
+    usage["normalized"] = usage["quantity"].astype(float) * pd.to_numeric(sizes, errors="coerce").fillna(0.0)
+    lines = ["\n4. EC2 of the chosen accounts, from the saved pull: carbon by Region and month, instance usage types "
+             "(h = hours; normalized: an xlarge hour counts 8; host = dedicated host, billed per host-hour)"]
+    say = lines.append
+    for want, match in chosen.items():
+        if len(match) != 1:
+            say(f"   {want}: {'no' if not match else len(match)} matching account ids")
+            continue
+        acct = match[0]
+        c, u = carbon[carbon["account_id"] == acct], usage[usage["account_id"] == acct]
+        by_r = c.groupby("region").agg(t=("total_lbm_kg", "sum"), s2=("scope2_lbm_kg", "sum")) / 1000
+        say(f"   ...{acct[-4:]}  EC2 tCO2e by Region: " + ", ".join(
+            f"{r} {v.t:.1f} (scope 2 {v.s2:.1f})" for r, v in by_r.sort_values("t", ascending=False).iterrows()))
+        months = sorted(set(c["month"].str[:7]) | set(u["month"].str[:7]))
+        cm = c.assign(month=c["month"].str[:7]).groupby("month")["total_lbm_kg"].sum() / 1000
+        um = u.assign(month=u["month"].str[:7]).groupby("month")["normalized"].sum() / 1000
+        say(f"     {'by month ' + months[0] + ' on, EC2 tCO2e:':<46}" + " ".join(f"{cm.get(m_, 0):6.1f}" for m_ in months))
+        say(f"     {'by month, normalized kilo-hours:':<46}" + " ".join(f"{um.get(m_, 0):6.0f}" for m_ in months))
+        top = u.groupby(["region", "usage_type"]).agg(h=("quantity", "sum"), n=("normalized", "sum"),
+                                                      billed=("billed_usd", "sum"))
+        for (r, ut), v in top.sort_values("billed", ascending=False).head(8).iterrows():
+            kind = "host" if HOST_USAGE_RE.match(ut) else f"{v.n / 1000:8.0f} k normalized"
+            say(f"     {r:<15}{ut:<40}{v.h:9,.0f} h  {kind:>20}  billed ${v.billed:,.0f}")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Pull: FOCUS list-price spend (Databricks or Athena)
 # ---------------------------------------------------------------------------
@@ -1298,9 +1364,9 @@ class Settings:
     min_improvement: float = 0.20
     max_calibration_wape: float = 0.10
     prior_strength: float = 1.0
-    alpha_buckets: str = "all"     # buckets the Region multipliers are fitted on ("all": every bucket)
+    alpha_buckets: str = "EC2,S3"  # buckets the Region multipliers are fitted on ("all": every bucket)
     other_level: str = "row"       # Other bucket fitted per Region row ("account": on account-month totals)
-    split_alpha: bool = False      # the Other bucket has Region multipliers of its own ("eu-west-1@Other")
+    split_alpha: bool = True       # the Other bucket has Region multipliers of its own ("eu-west-1@Other")
     regional: bool = True          # Bedrock services get a coefficient per Region
     components: bool = True      # EC2 and S3 split into usage components, when spend.csv has them
     cross_bucket: bool = True    # EC2 volumes, transfer and NAT also get a coefficient in the Other bucket
@@ -2339,11 +2405,9 @@ def print_summary(ds: Dataset, validation: dict, cfg: Settings):
 # ---------------------------------------------------------------------------
 
 DIAGNOSE_SPECS = [  # label, settings that differ from the defaults
-    ("whole services, Other multipliers", {"components": False, "cross_bucket": False, "alpha_buckets": "EC2,S3",
-                                           "split_alpha": True}),
-    ("components, Other multipliers", {"alpha_buckets": "EC2,S3", "split_alpha": True}),
-    ("shared multipliers, EC2 in dollars", {}),
-    ("same, EC2 in normalized hours", {"ec2_unit": "hours"}),
+    ("whole services", {"components": False, "cross_bucket": False}),
+    ("components, one multiplier set", {"alpha_buckets": "all", "split_alpha": False}),
+    ("components, Other's own multipliers", {}),
     ("same, EC2 by instance family", {"ec2_split": "family", "family_spread": 0.0}),
     ("same, families pulled to component", {"ec2_split": "family"}),
 ]
@@ -3334,13 +3398,13 @@ def main(argv=None):
         sp.add_argument("--weight-power", type=float, default=d.weight_power,
                         help="0 = plain least squares (large rows count most), 1 = every row counts alike")
         sp.add_argument("--alpha-buckets", default=d.alpha_buckets,
-                        help="buckets the Region multipliers are fitted on: all (default), or e.g. EC2,S3")
+                        help="buckets the Region multipliers are fitted on: EC2,S3 (default), or all")
         sp.add_argument("--no-regional", dest="regional", action="store_false",
                         help="one Bedrock coefficient for every Region, instead of one per Region")
         sp.add_argument("--split-alpha", dest="split_alpha", action="store_true", default=d.split_alpha,
-                        help="Region multipliers of its own for the Other bucket (default: one for every bucket)")
+                        help="Region multipliers of its own for the Other bucket (the default)")
         sp.add_argument("--shared-alpha", dest="split_alpha", action="store_false",
-                        help="one Region multiplier for every bucket (the default)")
+                        help="one Region multiplier for every bucket")
         sp.add_argument("--other-level", choices=["account", "row"], default=d.other_level,
                         help="fit the Other bucket per Region row (default) or on account-month totals")
         sp.add_argument("--no-components", dest="components", action="store_false",
@@ -3375,6 +3439,8 @@ def main(argv=None):
     pk.add_argument("--data", default="data", type=Path)
     pk.add_argument("--accounts", nargs="*", default=[], help="account ids, or their last digits, to inspect")
     pk.add_argument("--profile", help="AWS profile of the management (payer) account")
+    pk.add_argument("--offline", action="store_true",
+                    help="skip the Cost Explorer comparisons: only the chosen accounts' EC2 usage, from the saved pull")
 
     pr = sub.add_parser("predict", help="estimate a project's monthly emissions")
     pr.add_argument("--model", default="model/model.json", type=Path)
@@ -3441,7 +3507,10 @@ def main(argv=None):
         print(diagnose(*load_csvs(args.data), _fit_settings(args)))
 
     elif args.cmd == "check":
-        print(check_pull(_session(args.profile), args.data, args.accounts))
+        if not args.offline:
+            print(check_pull(_session(args.profile), args.data, args.accounts))
+        if args.accounts:
+            print(ec2_usage_detail(args.data, args.accounts))
 
     elif args.cmd == "predict":
         model = json.loads(args.model.read_text())
