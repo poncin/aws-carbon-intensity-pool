@@ -287,6 +287,9 @@ MARKETPLACE_FEATURE = "BedrockMarketplace"
 # emissions by the account's AWS-billed Bedrock spend, at tens of kg per dollar, so in the long tail they
 # would distort every other service
 ALWAYS_OWN_RE = re.compile(r"Bedrock", re.IGNORECASE)
+# Services whose carbon does not follow the Region they are billed in (Bedrock's GPU fleet, reached through
+# cross-Region inference): no Region multiplier, like services billed in the "global" pseudo-Region
+REGIONLESS_RE = re.compile(r"Bedrock", re.IGNORECASE)
 LIST_BASES = ("list", "marketplace")  # marketplace: billed at the model's published per-token price
 PRICE_VALUE_MAX = 1000  # characters per Price List filter value; the API allows 1,024
 PRICE_CACHE_VERSION = 2
@@ -1215,6 +1218,7 @@ class Settings:
     max_calibration_wape: float = 0.10
     prior_strength: float = 1.0
     alpha_buckets: str = "EC2,S3"  # buckets the Region multipliers are fitted on ("all": every bucket)
+    other_level: str = "account"   # Other bucket fitted on account-month totals ("row": per Region)
     components: bool = True      # EC2 and S3 split into usage components, when spend.csv has them
     cross_bucket: bool = True    # EC2 volumes, transfer and NAT also get a coefficient in the Other bucket
 
@@ -1231,7 +1235,7 @@ class Dataset:
     regions: list
     features: list
     feature_bucket: list
-    feature_global: list     # True when all of a service's spend is in the "global" pseudo-Region
+    feature_global: list     # True for services without a Region multiplier: all spend in "global", or Bedrock
     feature_stats: pd.DataFrame
     region_accounts: dict
     months: list
@@ -1239,6 +1243,8 @@ class Dataset:
     price_basis: str
     info: dict
     service_mix: dict | None = None  # service -> {component feature: share of its spend}
+    acct_month: np.ndarray | None = None  # account x month code per row
+    other_totals: dict | None = None      # scope group -> Other carbon per account x month code, all Regions
 
 
 SPEND_TEXT = ["month", "account_id", "region", "service", "component", "price_basis", "bucket"]
@@ -1434,12 +1440,13 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     info = {"rows_with_spend": int(len(ukey)), "list_price_share": round(list_share, 4)}
     keep_rows = row_total >= cfg.min_spend
     info["rows_below_min_spend"] = int((~keep_rows).sum())
-    idx = pd.DataFrame({
+    cells = pd.DataFrame({
         "month": np.asarray(m_cat.categories, object)[ukey // (NB * NR * NA)],
         "account_id": np.asarray(a_cat.categories, object)[(ukey // (NB * NR)) % NA],
         "region": np.asarray(r_cat.categories, object)[region_of_row],
         "bucket": np.asarray(BUCKETS, object)[ukey % NB],
-    })[keep_rows].reset_index(drop=True)
+    })
+    idx = cells[keep_rows].reset_index(drop=True)
     carbon = carbon.astype({c: str for c in CARBON_TEXT})
     present = set(zip(carbon["month"], carbon["account_id"]))  # account-months AWS reports at all
     has_carbon = np.fromiter(((m, a) in present for m, a in zip(idx["month"], idx["account_id"])), bool, len(idx))
@@ -1447,6 +1454,8 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     idx = idx[has_carbon].reset_index(drop=True)
     final = keep_rows.copy()
     final[keep_rows] = has_carbon
+    dropped = pd.MultiIndex.from_frame(cells.loc[~final & (cells["bucket"] == "Other").to_numpy(), KEYS])
+    del cells
     new_row = np.cumsum(final) - 1
     sel = final[row_of]
     X = np.bincount(new_row[row_of[sel]].astype(np.int64) * nf + position[f_row[sel]], weights=usd[sel],
@@ -1478,6 +1487,23 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     regions = sorted(idx["region"].unique())
     rmap = {r: i for i, r in enumerate(regions)}
     info.update(rows_used=int(len(X)), accounts=int(idx["account_id"].nunique()), regions=len(regions))
+
+    # Other carbon per account and month over every Region, rows without spend included, for the
+    # account-level fit: carbon reported in a Region where the account has no Other spend still counts
+    acct_codes, acct_names = pd.factorize(idx["account_id"])
+    mpos = {mth: i for i, mth in enumerate(months)}
+    acct_month = acct_codes.astype(np.int64) * len(months) + idx["month"].map(mpos).to_numpy(np.int64)
+    oc = cagg[cagg.index.get_level_values("bucket") == "Other"]
+    oc = oc[~oc.index.isin(dropped)]  # rows left out for too little spend: their carbon is left out too
+    oc = oc.groupby(level=["month", "account_id"]).sum()
+    apos = {a: i for i, a in enumerate(acct_names)}
+    ok = [(a in apos and mth in mpos) for mth, a in oc.index]
+    oc = oc[ok]
+    codes = np.array([apos[a] * len(months) + mpos[mth] for mth, a in oc.index], np.int64)
+    size = len(acct_names) * len(months)
+    col = {"scope2_lbm": oc["scope2_lbm_kg"], "scope1_3_lbm": oc["scope1_kg"] + oc["scope3_lbm_kg"],
+           "total_lbm": oc["total_lbm_kg"]}
+    other_totals = {g: np.bincount(codes, weights=col[g].to_numpy(float), minlength=size) for g in targets}
     own = np.array(["@" not in f for f in features])
     return Dataset(
         X=X,
@@ -1490,7 +1516,9 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         regions=regions,
         features=features,
         feature_bucket=fstats["bucket"].tolist(),
-        feature_global=[bool(global_only.get(f, False)) for f in features],
+        feature_global=[bool(global_only.get(f, False)) or (cfg.other_level == "account" and bucket_of(f) == "Other"
+                                                             and bool(REGIONLESS_RE.search(feature_base(f))))
+                        for f in features],
         feature_stats=fstats.drop(columns=["bucket_order", "is_tail"]),
         region_accounts=idx.groupby("region")["account_id"].nunique().to_dict(),
         months=months,
@@ -1498,6 +1526,8 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         price_basis=price_basis,
         info=info,
         service_mix=service_mix,
+        acct_month=acct_month,
+        other_totals=other_totals,
     )
 
 
@@ -1643,8 +1673,9 @@ def _alpha_rows(ds: Dataset, mult, cfg: Settings):
     return [sel if spend[r] > 0 and own[r] >= ALPHA_MIN_SHARE * spend[r] else None for r in range(R)]
 
 
-def fit_group(ds: Dataset, y, w, mult, cfg: Settings, prior=None):
+def fit_group(ds: Dataset, y, w, mult, cfg: Settings, prior=None, group=None):
     """Fit one scope group on the rows where mult > 0 (mult = row multiplicity)."""
+    group = group or next((g for g, v in ds.targets.items() if v is y), None)
     m = mult > 0
     R = len(ds.regions)
     region_spend = np.bincount(ds.ridx[m], weights=ds.row_spend[m] * mult[m], minlength=R)
@@ -1658,13 +1689,70 @@ def fit_group(ds: Dataset, y, w, mult, cfg: Settings, prior=None):
         res = fit_bilinear(*args, alpha_start=res["alpha"], beta_init=res["beta"], prior=prior, fixed=fixed,
                            alpha_rows=alpha_rows)
     alpha = np.where(region_spend > 0, res["alpha"], np.nan)  # Region absent from this sample
-    return alpha, res["beta"], res
+    beta = res["beta"]
+    if cfg.other_level == "account":
+        beta = _refit_other_by_account(ds, y, mult, alpha, beta, cfg, prior, res, group)
+    return alpha, beta, res
+
+
+def _penalized_nnls(G, h, lam, target):
+    """argmin over beta >= 0 of beta'G beta - 2 h'beta + sum lam (beta - target)^2."""
+    p = len(h)
+    Gp, hp = G + np.diag(lam), h + lam * target
+    try:
+        R = np.linalg.cholesky(Gp).T
+    except np.linalg.LinAlgError:
+        R = np.linalg.cholesky(Gp + 1e-9 * np.trace(Gp) / max(p, 1) * np.eye(p)).T
+    return nnls(R, np.linalg.solve(R.T, hp), maxiter=50 * max(p, 1))[0]
+
+
+def _refit_other_by_account(ds: Dataset, y, mult, alpha, beta, cfg: Settings, prior=None, res=None, group=None):
+    """The Other bucket's coefficients refitted on account-month totals, Region multipliers held fixed.
+
+    AWS can report a service's carbon in another Region than the one it is billed in (Bedrock through
+    cross-Region inference); per account and month, carbon and spend meet again wherever each landed.
+    """
+    rows = (ds.bucket == "Other") & (mult > 0)
+    cols = np.array([j for j, b in enumerate(ds.feature_bucket) if b == "Other"], int)
+    if not rows.any() or not len(cols):
+        return beta
+    a = np.where(np.isfinite(alpha), alpha, 1.0)[ds.ridx[rows]]
+    regionless = np.asarray(ds.feature_global, bool)[cols]
+    keys, k = np.unique(ds.acct_month[rows], return_inverse=True)
+    K = len(keys)
+    D = np.column_stack([np.bincount(k, weights=ds.X[rows, j] * (1.0 if regionless[c] else a), minlength=K)
+                         for c, j in enumerate(cols)])
+    totals = (ds.other_totals or {}).get(group)
+    t = totals[keys] if totals is not None else np.bincount(k, weights=y[rows], minlength=K)
+    m_k = np.bincount(k, weights=mult[rows], minlength=K) / np.maximum(np.bincount(k, minlength=K), 1)
+    spend = np.bincount(k, weights=ds.row_total[rows], minlength=K)
+    wk = m_k / np.power(spend + float(np.median(spend)), cfg.weight_power)
+    Dw = D * wk[:, None]
+    G, h = Dw.T @ D, Dw.T @ t
+    diag = np.diag(G).copy()
+    floor = 1e-6 * (diag.mean() if diag.mean() > 0 else 1.0)
+    z = D.sum(axis=1)
+    beta0 = float((wk * z * t).sum() / max(float((wk * z * z).sum()), 1e-300))
+    lam, target = cfg.ridge * diag + floor, np.full(len(cols), beta0)
+    if prior is not None and prior["mB"][cols].any():
+        free = _penalized_nnls(G, h, lam, target)
+        s2 = float((wk * (t - D @ free) ** 2).sum() / max(K - len(cols), 1))  # noise at this level
+        u, o = (res or {}).get("u", 0.0), (res or {}).get("o", 0.0)
+        bp = np.exp(prior["pB"][cols] + o + np.where(prior["gB"][cols], u, 0.0))
+        lp = cfg.prior_strength * s2 / np.maximum(bp ** 2 * prior["vB"][cols], 1e-300)
+        covered = prior["mB"][cols]
+        lam, target = np.where(covered, lp + floor, lam), np.where(covered, bp, target)
+    out = beta.copy()
+    out[cols] = _penalized_nnls(G, h, lam, target)
+    return out
 
 
 def predict_rows(ds: Dataset, alpha, beta, rows):
     every = rows.dtype == bool and rows.all()
     a = alpha[ds.ridx] if every else alpha[ds.ridx[rows]]
-    return np.where(np.isfinite(a), a, 1.0) * ((ds.X if every else ds.X[rows]) @ beta)
+    X = ds.X if every else ds.X[rows]
+    g = np.asarray(ds.feature_global, bool)  # no Region multiplier
+    return np.where(np.isfinite(a), a, 1.0) * (X @ np.where(g, 0.0, beta)) + X @ np.where(g, beta, 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1971,11 +2059,12 @@ def print_summary(ds: Dataset, validation: dict, cfg: Settings):
 # Diagnose command
 # ---------------------------------------------------------------------------
 
-DIAGNOSE_SPECS = [  # label, EC2/S3 components, cross-bucket copies, buckets the Region multipliers come from
-    ("whole services", False, False, None),
-    ("components", True, False, None),
-    ("components + EC2 extras in Other", True, True, None),
-    ("same, multipliers from all buckets", True, True, "all"),
+DIAGNOSE_SPECS = [  # label, EC2/S3 components, cross-bucket copies, Region multipliers from, Other fitted by
+    ("whole services", False, False, None, "account"),
+    ("components", True, False, None, "account"),
+    ("components + EC2 extras in Other", True, True, None, "account"),
+    ("same, Other by Region row", True, True, None, "row"),
+    ("same, multipliers from all buckets", True, True, "all", "row"),
 ]
 DIAGNOSE_POWERS = (1.0, 0.5, 0.0)
 
@@ -2001,6 +2090,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
     if "component" in spend:
         sm["component"] = _cat(spend["component"], _text)
     sm = sm[sm["month"].isin(ds0.months).to_numpy()]
+    del ds0  # only its window was needed
     kg = cm.pivot_table(index="month", columns="bucket", values="total_lbm_kg", aggfunc="sum").reindex(columns=BUCKETS)
     usd = sm.groupby(["month", "bucket"], observed=True)["spend_usd"].sum().unstack().reindex(index=kg.index, columns=BUCKETS)
     say("\n1. Carbon (total LBM) and list-price spend by bucket")
@@ -2038,18 +2128,18 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
     results, best, best_comp = [], None, None
     has_components = "component" in sm and (sm["component"] != "").any()
     prepared = {}
-    for label, comp, cross, alpha_from in DIAGNOSE_SPECS:
+    for label, comp, cross, alpha_from, level in DIAGNOSE_SPECS:
         if comp and not has_components:
-            say(f"   {label:<34} skipped: spend.csv has no component column (rerun pull)")
+            say(f"   {label:<36} skipped: spend.csv has no component column (rerun pull)")
             continue
-        if (comp, cross) not in prepared:
+        key = (comp, cross, level)
+        if key not in prepared:
             prepared.clear()  # one prepared dataset at a time, besides the best one
-            prepared[(comp, cross)] = ds0 if not comp else prepare(carbon, spend, replace(cfg, components=comp,
-                                                                                         cross_bucket=cross))
-        ds = prepared[(comp, cross)]
+            prepared[key] = prepare(carbon, spend, replace(cfg, components=comp, cross_bucket=cross, other_level=level))
+        ds = prepared[key]
         for power in DIAGNOSE_POWERS:
             c = replace(cfg, components=comp, cross_bucket=cross, weight_power=power, bootstrap=0,
-                        alpha_buckets=alpha_from or cfg.alpha_buckets)
+                        alpha_buckets=alpha_from or cfg.alpha_buckets, other_level=level)
             w = _weights(ds, c)
             full = np.ones(len(ds.row_spend))
             fits = {g: fit_group(ds, y, w, full, c) for g, y in ds.targets.items()}
@@ -2058,18 +2148,21 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
             results.append((label, power, cv))
             score = cv["improvement"] if np.isfinite(cv["improvement"]) else -1e9
             if best is None or score > best[0]:
-                best = (score, label, power, ds, fits)
+                best = (score, label, power, ds, fits, c)
             if comp and (best_comp is None or score > best_comp[0]):
-                best_comp = (score, label, power, ds, fits)
+                best_comp = (score, label, power, ds, fits, c)
             del fits
             say(f"   {label:<36}{power:8.1f}{pct(cal.get('EC2')):>7}{pct(cal.get('S3')):>7}{pct(cal.get('Other')):>7}"
                 f"{pct(cv['other_wape_model']):>9}{pct(cv['other_wape_baseline']):>9}{pct(cv['improvement']):>7}")
             log.info("Diagnose: %s, weight power %.1f done", label, power)
 
     # 3. Coefficients of the option that does best on held-out accounts (with components, when there are some)
-    _, label, power, ds, fits = best_comp or best
+    _, label, power, ds, fits, bc = best_comp or best
+    flags = [f"--weight-power {power:g}"] + ([f"--alpha-buckets {bc.alpha_buckets}"] if bc.alpha_buckets != Settings().alpha_buckets else []) \
+        + ([f"--other-level {bc.other_level}"] if bc.other_level != Settings().other_level else []) \
+        + (["--no-cross-bucket"] if bc.components and not bc.cross_bucket else []) + ([] if bc.components else ["--no-components"])
     say(f"\n3. Coefficients, best option{' with components' if best_comp else ''}: {label}, weights {power:.1f} "
-        f"(kg per list-price $, at alpha = 1; multipliers from {cfg.alpha_buckets if 'all' not in label else 'all'})")
+        f"(kg per list-price $, at alpha = 1). To fit it: fit {' '.join(flags)}")
     say(f"   {'feature':<36}{'bucket':<11}{'share':>7}{'accts':>7}{'scope2':>9}{'s1+3':>9}{'total':>9}")
     fst = ds.feature_stats.set_index("feature")
     order = [f for f in ds.features if bucket_of(f) != "Other" or f == LONG_TAIL]
@@ -2109,7 +2202,8 @@ def _bucket_attribution(ds: Dataset, fits: dict, cfg: Settings, buckets=("EC2", 
     A, Y = {}, {}
     for g, (alpha, _, _) in fits.items():
         a = np.where(np.isfinite(alpha), alpha, 1.0)[ds.ridx]
-        A[g] = np.column_stack([np.bincount(acc, weights=ds.X[:, j] * a, minlength=nA) for j in cols])
+        A[g] = np.column_stack([np.bincount(acc, weights=ds.X[:, j] * (1.0 if ds.feature_global[j] else a), minlength=nA)
+                                for j in cols])
         Y[g] = np.column_stack([np.bincount(acc[ds.bucket == b], weights=ds.targets[g][ds.bucket == b], minlength=nA)
                                 for b in buckets])
     rng = np.random.default_rng(cfg.seed)
@@ -2205,7 +2299,9 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
         for g, p in model["groups"].items():
             nd = len(p["beta_draws"])
             pooled = p.get("prior_only_services", {})
-            b, bd = 0.0, np.zeros(nd)
+            b, bd = 0.0, np.zeros(nd)    # scaled by the Region multiplier
+            bu, bud = 0.0, np.zeros(nd)  # not: global-only and Bedrock services
+            regionless = model.get("feature_global_only", {})
             for base, weight in parts:
                 own = [f for f in feats if feature_base(f) == base]  # one per bucket it is reported in
                 extra = [s for s in pooled if feature_base(s) == base and s not in feats]
@@ -2222,14 +2318,20 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
                         raise SystemExit(f"Unknown service '{base}' for bucket {bucket}; use one of {known}")
                 for f in used:
                     j = feats[f]
-                    b += weight * p["beta"][j]
-                    bd = bd + weight * np.array([d[j] for d in p["beta_draws"]], float)
+                    draw = weight * np.array([d[j] for d in p["beta_draws"]], float)
+                    if regionless.get(f):
+                        bu, bud = bu + weight * p["beta"][j], bud + draw
+                    else:
+                        b, bd = b + weight * p["beta"][j], bd + draw
                     line_features.add(f)
                     sources.add("own" if f != LONG_TAIL else "long tail")
                 for s in extra:
                     q = pooled[s]
-                    b += weight * q["beta"]
-                    bd = bd + weight * q["beta"] * np.exp(rng.normal(0, q["log_sd"], nd))
+                    draw = weight * q["beta"] * np.exp(rng.normal(0, q["log_sd"], nd))
+                    if q.get("global_only"):
+                        bu, bud = bu + weight * q["beta"], bud + draw
+                    else:
+                        b, bd = b + weight * q["beta"], bd + draw
                     sources.add("pooled")
                     warn(f"'{s}': no data of your own, using the pooled coefficient")
             r = regs.get(region)
@@ -2243,9 +2345,10 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
             else:
                 a, ad = 1.0, np.ones(nd)
                 warn(f"Region '{region}' not in the model; using the average Region (alpha = 1)")
-            row[f"{g}_kg"] = a * b * spend
+            row[f"{g}_kg"] = (a * b + bu) * spend
             if nd:
-                totals = ad * bd * spend if totals is None else totals + ad * bd * spend
+                part = (ad * bd + bud) * spend
+                totals = part if totals is None else totals + part
         row["total_kg"] = sum(row[f"{g}_kg"] for g in model["groups"])
         row["source"] = " + ".join(s for s in ("own", "pooled", "long tail") if s in sources)
         row["low_confidence"] = bool(line_features & low_conf)
@@ -2764,6 +2867,8 @@ def main(argv=None):
                         help="0 = plain least squares (large rows count most), 1 = every row counts alike")
         sp.add_argument("--alpha-buckets", default=d.alpha_buckets,
                         help="buckets the Region multipliers are fitted on, e.g. EC2,S3 (default) or all")
+        sp.add_argument("--other-level", choices=["account", "row"], default=d.other_level,
+                        help="fit the Other bucket on account-month totals (default) or per Region row")
         sp.add_argument("--no-components", dest="components", action="store_false",
                         help="fit EC2 and S3 as whole services, not by usage component")
         sp.add_argument("--no-cross-bucket", dest="cross_bucket", action="store_false",

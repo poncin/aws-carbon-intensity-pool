@@ -108,16 +108,17 @@ def test_pool_improves_a_new_project_for_the_smallest_company(pool):
     services = sorted({s for g in prior["scope_groups"].values() for s in g["services"]})
     project = pd.DataFrame([{"region": "global" if m.bucket_of(s) == "CloudFront" or s == "AmazonRoute53" else main,
                              "service": s, "monthly_spend_usd": 1000.0} for s in services])
-    true = sum(truth["alpha"][g][r] * tc["beta"][g][s] * 1000
-               for r, s in zip(project.region, project.service) for g in m.SIM_GROUPS)
+    line_true = np.array([sum(truth["alpha"][g][r] * tc["beta"][g][s] * 1000 for g in m.SIM_GROUPS)
+                          for r, s in zip(project.region, project.service)])
 
-    def error(model_dir):
+    def errors(model_dir):
         est = m.predict_project(json.loads((model_dir / "model.json").read_text()), project)
-        return abs(est.iloc[-1]["total_kg"] / true - 1)
+        lines = est.iloc[:-1]["total_kg"].to_numpy()
+        return abs(lines.sum() / line_true.sum() - 1), float(np.mean(np.abs(lines / line_true - 1)))
 
-    own, pooled = error(pool / "own" / small), error(pool / "pooled" / small)
-    assert pooled < own
-    assert pooled < 0.20  # a pool of three other companies; ten bring it to about 1% in the README test
+    (own_total, own_line), (pooled_total, pooled_line) = errors(pool / "own" / small), errors(pool / "pooled" / small)
+    assert pooled_line < own_line  # the pool fixes the services this company rarely uses
+    assert pooled_total < 0.20  # a pool of three other companies; ten bring it to about 1% in the README test
 
 
 def test_pooled_fit_reports_both_holdouts_and_keeps_own_values(pool):

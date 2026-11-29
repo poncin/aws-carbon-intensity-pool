@@ -288,3 +288,33 @@ def test_region_multipliers_from_ec2_and_s3_resist_carbon_reported_elsewhere():
         return a[ds.regions.index("eu-west-3")] / a[ds.regions.index("eu-west-1")]  # truth: 1.0
 
     assert abs(ratio("EC2,S3") - 1) < 0.1 < abs(ratio("all") - 1)
+
+
+def test_other_by_account_meets_carbon_reported_in_another_region():
+    carbon, spend = make_data(n_accounts=200)
+    users = sorted(spend.loc[spend["region"] == "eu-west-3", "account_id"].unique())[:40]
+    months = sorted(spend["month"].unique())
+    bedrock = pd.DataFrame([(mth, a, "eu-west-3", "AmazonBedrock", "", "Other", 200.0, "list")
+                            for a in users for mth in months], columns=spend.columns)
+    rows = [(mth, a, "eu-west-1", "Other", "v3.0.1", 0.6 * 6000, 0.012 * 6000, 0.388 * 6000, 6000.0)
+            for a in users for mth in months]  # 30 kg/$, reported in eu-west-1
+    # like a landing zone: every account has some Other spend in eu-west-1, so the rows exist
+    config = pd.DataFrame([(mth, a, "eu-west-1", "AWSConfig", "", "Other", 20.0, "list")
+                           for a in users for mth in months], columns=spend.columns)
+    bedrock = pd.concat([bedrock, config], ignore_index=True)
+    extra = pd.DataFrame(rows, columns=["month", "account_id", "region", "bucket", "model_version", "scope2_lbm_kg",
+                                        "scope1_kg", "scope3_lbm_kg", "total_lbm_kg"])
+    carbon2, spend2 = pd.concat([carbon, extra], ignore_index=True), pd.concat([spend, bedrock], ignore_index=True)
+
+    def fit_other(level):
+        cfg = m.Settings(bootstrap=0, other_level=level)
+        ds = m.prepare(carbon2, spend2, cfg)
+        w = m._weights(ds, cfg)
+        fits = {g: m.fit_group(ds, y, w, np.ones(len(ds.row_spend)), cfg) for g, y in ds.targets.items()}
+        j = ds.features.index("AmazonBedrock")
+        return m.calibration(ds, fits, ("Other",))["Other"], sum(f[1][j] for f in fits.values()), ds.feature_global[j]
+
+    wape_acc, beta_acc, regionless = fit_other("account")
+    wape_row, _, _ = fit_other("row")
+    assert regionless and beta_acc == pytest.approx(30.0, rel=0.05)
+    assert wape_acc < 0.05 < wape_row
