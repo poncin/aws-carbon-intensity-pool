@@ -21,31 +21,36 @@ KG_PER_HOUR = 0.0012                    # EC2 carbon per normalized hour, at gri
 KG_PER_USD = {"ebs": 0.01, "storage": 0.03, "rds": 0.05}  # at price level 1 and grid 1
 
 
-def make_data(n_accounts=250, n_months=4, seed=5):
+def make_data(n_accounts=250, n_months=4, seed=5, kg_per_hour=None):
+    """kg_per_hour: EC2 carbon per normalized hour of each family, at grid 1 (default: the same for both)."""
     rng = np.random.default_rng(seed)
+    kg_h = kg_per_hour or {f: KG_PER_HOUR for f in PER_HOUR}
     months = [str(p) for p in pd.period_range("2026-01", periods=n_months, freq="M")]
     spend, carbon = [], []
     for a in range(n_accounts):
         acct = f"{a:012d}"
-        size, newer = rng.lognormal(0, 1.0), rng.uniform(0, 1)  # share of hours on the dearer family
+        size, newer = rng.lognormal(0, 1.0), rng.uniform(0, 1)  # share of hours on m7a
+        volumes = rng.uniform(0.1, 0.5)  # EBS per instance dollar, so volumes and instances can be told apart
         regions = [r for r in GRID if rng.random() < 0.6] or ["eu-west-1"]
         rds = rng.random() < 0.5
         for mth in months:
             for r in regions:
                 hours = 30000 * size / len(regions) * rng.lognormal(0, 0.1)
                 p, g = PRICE[r], GRID[r]
-                usd_inst = hours * p * ((1 - newer) * PER_HOUR["m5"] + newer * PER_HOUR["m7a"])
-                ebs, s3 = 0.3 * usd_inst, 0.2 * usd_inst
-                rows = [("AmazonEC2", "compute", usd_inst, hours, usd_inst), ("AmazonEC2", "ebs", ebs, 0.0, 0.0),
-                        ("AmazonS3", "storage", s3, 0.0, 0.0)]
-                ec2_kg = hours * KG_PER_HOUR * g + ebs / p * KG_PER_USD["ebs"] * g
+                fam_hours = {"m5": hours * (1 - newer), "m7a": hours * newer}
+                fam_usd = {f: h * p * PER_HOUR[f] for f, h in fam_hours.items()}
+                usd_inst = sum(fam_usd.values())
+                ebs, s3 = volumes * usd_inst, 0.2 * usd_inst
+                rows = [("AmazonEC2", "compute", f, fam_usd[f], fam_hours[f], fam_usd[f]) for f in fam_hours]
+                rows += [("AmazonEC2", "ebs", "", ebs, 0.0, 0.0), ("AmazonS3", "storage", "", s3, 0.0, 0.0)]
+                ec2_kg = sum(h * kg_h[f] for f, h in fam_hours.items()) * g + ebs / p * KG_PER_USD["ebs"] * g
                 kg = {"EC2": ec2_kg, "S3": s3 / p * KG_PER_USD["storage"] * g}
                 if rds:
-                    rows.append(("AmazonRDS", "", 0.5 * usd_inst, 0.0, 0.0))
+                    rows.append(("AmazonRDS", "", "", 0.5 * usd_inst, 0.0, 0.0))
                     kg["Other"] = 0.5 * usd_inst / p * KG_PER_USD["rds"] * g
-                spend += [(mth, acct, r, svc, c, x, h, hu) for svc, c, x, h, hu in rows]
+                spend += [(mth, acct, r, *row) for row in rows]
                 carbon += [(mth, acct, r, b, v * rng.lognormal(0, 0.02)) for b, v in kg.items()]
-    spend = pd.DataFrame(spend, columns=["month", "account_id", "region", "service", "component", "spend_usd",
+    spend = pd.DataFrame(spend, columns=["month", "account_id", "region", "service", "component", "family", "spend_usd",
                                          "normalized_hours", "normalized_hours_usd"])
     spend["bucket"], spend["price_basis"] = spend["service"].map(m.bucket_of), "list"
     carbon = pd.DataFrame(carbon, columns=["month", "account_id", "region", "bucket", "kg"])
@@ -84,8 +89,8 @@ def test_size_factors_follow_aws_normalization():
 
 def test_hours_value_each_region_feature_at_its_own_average_price(data):
     carbon, spend = data
-    ds_h, _, _ = fit(carbon, spend)
-    ds_u, _, _ = fit(carbon, spend, ec2_unit="usd")
+    ds_h, _, _ = fit(carbon, spend, ec2_unit="hours")
+    ds_u, _, _ = fit(carbon, spend)
     j = ds_h.features.index("AmazonEC2:compute")
     for r in GRID:  # each Region keeps its instance spend: hours are valued at its own average price
         rows_h, rows_u = ds_h.ridx == ds_h.regions.index(r), ds_u.ridx == ds_u.regions.index(r)
@@ -98,8 +103,8 @@ def test_hours_value_each_region_feature_at_its_own_average_price(data):
 
 def test_hours_explain_ec2_carbon_where_dollars_cannot(data):
     carbon, spend = data
-    _, _, cal_h = fit(carbon, spend)
-    _, _, cal_u = fit(carbon, spend, ec2_unit="usd")
+    _, _, cal_h = fit(carbon, spend, ec2_unit="hours")
+    _, _, cal_u = fit(carbon, spend)
     assert cal_h["EC2"] < 0.03                 # the noise
     assert cal_u["EC2"] > 3 * cal_h["EC2"]     # dearer instances read as more carbon
     assert cal_h["Other"] < 0.03 and cal_h["S3"] < 0.03  # Region multipliers still shared by every bucket
@@ -107,7 +112,7 @@ def test_hours_explain_ec2_carbon_where_dollars_cannot(data):
 
 def test_without_hours_in_the_spend_file_ec2_stays_in_dollars(data):
     carbon, spend = data
-    ds, _, _ = fit(carbon, spend.drop(columns=["normalized_hours", "normalized_hours_usd"]))
+    ds, _, _ = fit(carbon, spend.drop(columns=["normalized_hours", "normalized_hours_usd"]), ec2_unit="hours")
     assert ds.hour_price is None and ds.info["ec2_spend_in_hours"] == 0
 
 
@@ -116,7 +121,7 @@ def test_predict_takes_instance_types_and_hours(data, tmp_path):
     carbon.to_csv(tmp_path / "carbon.csv", index=False)
     spend.to_csv(tmp_path / "spend.csv", index=False)
     m.main(["fit", "--data", str(tmp_path), "--out", str(tmp_path / "model"), "--bootstrap", "20", "--folds", "3",
-            "--months", "0"])
+            "--months", "0", "--ec2-unit", "hours"])
     model = json.loads((tmp_path / "model" / "model.json").read_text())
     assert model["settings"]["ec2_unit"] == "hours" and "AmazonEC2:compute" in model["ec2_hour_price"]["features"]
     project = pd.DataFrame({"region": ["eu-west-1", "eu-west-1", "eu-west-3"],
@@ -139,3 +144,43 @@ def test_diagnose_compares_dollars_and_hours(data):
             or line.startswith("   shared multipliers, EC2 in dollars")}
     ec2 = lambda label: float(rows[label][47:54].strip().rstrip("%"))
     assert ec2("same, EC2 in normalized hours") < ec2("shared multipliers, EC2 in dollars")
+
+
+def test_a_coefficient_per_family_when_carbon_per_hour_differs_between_families():
+    # per hour, m7a carries half m5's carbon though it costs twice as much: neither hours nor dollars say it
+    logging.disable(logging.WARNING)
+    carbon, spend = make_data(kg_per_hour={"m5": 0.0020, "m7a": 0.0010})
+    ds_c, _, cal_c = fit(carbon, spend)
+    ds_h, _, cal_h = fit(carbon, spend, ec2_unit="hours")
+    ds_f, fits, cal_f = fit(carbon, spend, ec2_split="family")
+    logging.disable(logging.NOTSET)
+    assert {"AmazonEC2:m5", "AmazonEC2:m7a"} <= set(ds_f.features) and "AmazonEC2:compute" not in ds_f.features
+    assert cal_f["EC2"] < 0.03 and cal_c["EC2"] > 0.05 and cal_h["EC2"] > 0.05  # neither unit alone can say it
+    per_hour = {f: sum(g[1][ds_f.features.index(f"AmazonEC2:{f}")] for g in fits.values())
+                * ds_f.hour_price["features"][f"AmazonEC2:{f}"]["all"] for f in PER_HOUR}
+    assert per_hour["m7a"] / per_hour["m5"] == pytest.approx(0.5, rel=0.1)
+    assert ds_f.component_feature["AmazonEC2:m7a"] == "AmazonEC2:m7a"
+
+
+def test_a_small_family_keeps_its_component(data):
+    carbon, spend = data
+    few = spend["account_id"].isin(spend["account_id"].unique()[:5]) | (spend["family"] != "m7a")
+    ds, _, _ = fit(carbon, spend[few], ec2_split="family")  # m7a in 5 accounts: under the 10-account minimum
+    assert "AmazonEC2:m5" in ds.features and "AmazonEC2:m7a" not in ds.features and "AmazonEC2:compute" in ds.features
+
+
+def test_predict_by_family_and_an_unknown_family_takes_the_mix(tmp_path):
+    logging.disable(logging.WARNING)
+    carbon, spend = make_data(kg_per_hour={"m5": 0.0020, "m7a": 0.0010})
+    carbon.to_csv(tmp_path / "carbon.csv", index=False)
+    spend.to_csv(tmp_path / "spend.csv", index=False)
+    m.main(["fit", "--data", str(tmp_path), "--out", str(tmp_path / "model"), "--bootstrap", "20", "--folds", "3",
+            "--months", "0", "--ec2-split", "family"])
+    logging.disable(logging.NOTSET)
+    model = json.loads((tmp_path / "model" / "model.json").read_text())
+    project = pd.DataFrame({"region": ["eu-west-1"] * 3, "instance": ["m5.xlarge", "m7a.xlarge", "c5.xlarge"],
+                            "monthly_hours": [730.0] * 3})
+    est = m.predict_project(model, project)
+    np.testing.assert_allclose(est["total_kg"].iloc[:2], [730 * 8 * 0.0020 * 1.3, 730 * 8 * 0.0010 * 1.3], rtol=0.05)
+    assert est["service"].iloc[2] == "AmazonEC2 (your instances' mix)"
+    assert est["total_kg"].iloc[1] < est["total_kg"].iloc[2] < est["total_kg"].iloc[0]

@@ -143,6 +143,9 @@ def test_usage_is_valued_at_public_prices(tmp_path):
     assert hours.loc[("AmazonEC2", "compute"), "normalized_hours"] == pytest.approx(820 * 4)  # a large counts 4
     assert hours.loc[("AmazonEC2", "compute"), "normalized_hours_usd"] == pytest.approx(820 * 0.112)
     assert hours.drop(("AmazonEC2", "compute"))["normalized_hours"].sum() == 0  # volumes, RDS, Marketplace: none
+    fam = out.groupby(["service", "family"])["spend_usd"].sum()
+    assert fam[("AmazonEC2", "m5")] == pytest.approx(820 * 0.112)  # on-demand and Spot hours of the m5 family
+    assert set(out.loc[out["service"] != "AmazonEC2", "family"]) == {""}
 
     cached = json.loads((tmp_path / "prices.json").read_text())
     assert cached["AmazonEC2|EUW3-SpotUsage:m5.large"] is None  # lookups by name: Spot has no price of its own
@@ -276,8 +279,9 @@ def test_an_interrupted_pull_resumes_where_it_stopped(tmp_path):
     path.write_text("previous version\n")
     assert m.pull_spend_ce(fourth, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1, marketplace=False,
                            spend_path=path) is None
-    written = pd.read_csv(path, dtype={"account_id": str, "component": str, "month": str}).fillna({"component": ""})
-    keys = ["month", "account_id", "region", "service", "component", "price_basis"]
+    written = pd.read_csv(path, dtype={"account_id": str, "component": str, "family": str, "month": str}).fillna(
+        {"component": "", "family": ""})
+    keys = ["month", "account_id", "region", "service", "component", "family", "price_basis"]
     pd.testing.assert_frame_equal(written.sort_values(keys).reset_index(drop=True)[out.columns],
                                   out.sort_values(keys).reset_index(drop=True), check_dtype=False)
     assert not path.with_name("spend.csv.part").exists()
