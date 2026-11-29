@@ -184,3 +184,26 @@ def test_predict_by_family_and_an_unknown_family_takes_the_mix(tmp_path):
     np.testing.assert_allclose(est["total_kg"].iloc[:2], [730 * 8 * 0.0020 * 1.3, 730 * 8 * 0.0010 * 1.3], rtol=0.05)
     assert est["service"].iloc[2] == "AmazonEC2 (your instances' mix)"
     assert est["total_kg"].iloc[1] < est["total_kg"].iloc[2] < est["total_kg"].iloc[0]
+
+
+def test_families_lean_on_their_component_only_as_far_as_their_data_is_thin():
+    logging.disable(logging.WARNING)
+    carbon, spend = make_data(kg_per_hour={"m5": 0.0020, "m7a": 0.0010})  # kg per $: 0.083 and 0.021
+    per_usd = {}
+    for spread in (0.0, 0.5, 0.01):
+        ds, fits, _ = fit(carbon, spend, ec2_split="family", family_spread=spread)
+        per_usd[spread] = {f: sum(g[1][ds.features.index(f"AmazonEC2:{f}")] for g in fits.values()) for f in PER_HOUR}
+    logging.disable(logging.NOTSET)
+    assert ds.feature_group == {"AmazonEC2:m5": "compute", "AmazonEC2:m7a": "compute"}
+    for f in PER_HOUR:  # 250 accounts each: the default spread leaves them where their data puts them
+        assert per_usd[0.5][f] == pytest.approx(per_usd[0.0][f], rel=0.02)
+    tight = per_usd[0.01]  # a 1% spread forces them together
+    assert tight["m7a"] / tight["m5"] > 0.9 and per_usd[0.0]["m7a"] / per_usd[0.0]["m5"] < 0.35
+
+
+def test_holdout_reports_ec2_and_s3(data):
+    carbon, spend = data
+    cfg = m.Settings(bootstrap=0, folds=3)
+    ds = m.prepare(carbon, spend, cfg)
+    cv = m.cross_validate(ds, cfg, m._weights(ds, cfg))["total_lbm"]
+    assert 0 < cv["ec2_wape_holdout"] < 1 and 0 < cv["s3_wape_holdout"] < 0.1

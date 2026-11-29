@@ -1306,6 +1306,7 @@ class Settings:
     cross_bucket: bool = True    # EC2 volumes, transfer and NAT also get a coefficient in the Other bucket
     ec2_unit: str = "usd"        # EC2 instances by list-price dollars ("hours": by normalized instance-hours)
     ec2_split: str = "component"  # EC2 instances by component ("family": a coefficient per instance family)
+    family_spread: float = 0.5    # with families: their expected spread around their component's average (0 = no pull)
 
 
 @dataclass
@@ -1332,6 +1333,7 @@ class Dataset:
     other_totals: dict | None = None      # scope group -> Other carbon per account x month code, all Regions
     hour_price: dict | None = None        # EC2 list $ per normalized instance-hour, by feature and Region
     component_feature: dict | None = None  # "AmazonEC2:compute-storage" -> the feature it was fitted as
+    feature_group: dict | None = None      # EC2 instance family feature -> its component ("AmazonEC2:r6i" -> "compute-r")
 
 
 SPEND_TEXT = ["month", "account_id", "region", "service", "component", "family", "price_basis", "bucket"]
@@ -1419,7 +1421,33 @@ def _family_components(spend: pd.DataFrame, cfg: Settings) -> pd.Categorical:
     cats = sorted(set(labels))
     pos = {x: i for i, x in enumerate(cats)}
     log.info("EC2 instance families with a coefficient of their own: %d of %d", len(own), sum(1 for f in fcats if f))
-    return pd.Categorical.from_codes(np.array([pos[x] for x in labels], np.int64)[inv], cats)
+    group, best = {}, {}  # each family's component: the one holding most of its spend
+    pair_usd = np.bincount(inv, weights=usd, minlength=len(uk))
+    for k, v in zip(uk, pair_usd):
+        f = fcats[k % width - 1] if k % width else ""
+        if f in own and v > best.get(f, -1.0):
+            group[f], best[f] = ccats[k // width], v
+    return pd.Categorical.from_codes(np.array([pos[x] for x in labels], np.int64)[inv], cats), group
+
+
+INSTANCE_COMPONENTS = ("compute", "compute-graviton", "compute-burst", "compute-c", "compute-r", "compute-storage",
+                       "accelerated", "highmem")
+
+
+def _feature_groups(features, family_group: dict) -> dict | None:
+    """EC2 instance features by component: each family, and the component's own feature for the rest."""
+    if not family_group:
+        return None
+    out = {}
+    for f in features:
+        if "@" in f or not f.startswith("AmazonEC2:"):
+            continue
+        part = f.split(":", 1)[1]
+        g = family_group.get(part) or (part if part in INSTANCE_COMPONENTS else None)
+        if g:
+            out[f] = g
+    sizes = pd.Series(out).value_counts()
+    return {f: g for f, g in out.items() if sizes[g] > 1} or None
 
 
 def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_services=()) -> Dataset:
@@ -1469,8 +1497,9 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     if "component" not in spend or not cfg.components:
         spend["component"] = pd.Categorical([""] * len(spend))
     spend["component"] = _cat(spend["component"], _text)
+    family_group = {}
     if cfg.ec2_split == "family" and cfg.components and "family" in spend:
-        spend["component"] = _family_components(spend, cfg)
+        spend["component"], family_group = _family_components(spend, cfg)
 
     # One feature per (service, component) pair: decided on the pairs, then spread to the rows
     grouped = spend.groupby(["service", "component"], observed=True, sort=True)
@@ -1722,6 +1751,7 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         other_totals=other_totals,
         hour_price=hour_price,
         component_feature=component_feature,
+        feature_group=_feature_groups(features, family_group),
     )
 
 
@@ -1747,7 +1777,7 @@ def _prior_offsets(alpha, beta, prior):
 
 def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
                  alpha_start=None, beta_init=None, prior=None, fixed=None, alpha_rows=None, groups=None,
-                 unscaled=None, max_iter=100, tol=1e-6):
+                 unscaled=None, fused=None, max_iter=100, tol=1e-6):
     """Alternating non-negative least squares for y ~ alpha[ridx] * (X @ beta).
 
     Without a prior, beta is shrunk lightly towards the pooled intensity and alpha towards the
@@ -1760,6 +1790,10 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
     service) for multipliers that only meet their own services (the Other bucket's): each group's
     multipliers are normalized on their own, since its scale and its services' cannot be told apart.
     Services marked `unscaled` take no multiplier: y ~ alpha * (X_s @ beta_s) + X_u @ beta_u.
+    `fused` = ([(feature indices, their spend weights)], spread, design effect): each feature of a set is pulled
+    towards the set's spend-weighted average, as by a prior of that relative spread, against the fit's own noise
+    (inflated by the design effect, rows per account, since an account's errors persist across its rows). A
+    well-measured feature barely moves; a sparse one leans on its siblings (EC2 families within a component).
     """
     n_regions, p = len(region_spend), X.shape[1]
     fixed = np.zeros(n_regions, bool) if fixed is None else np.asarray(fixed, bool)
@@ -1795,6 +1829,8 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
             Ga[r], ha[r] = Gr[r], hr[r]
         del Xm, Xw
     unsc = np.zeros(p, bool) if unscaled is None else np.asarray(unscaled, bool)
+    if fused:
+        yy, n_rows = float((w * y * y).sum()), int((w > 0).sum())
     G = np.zeros((p, p))
     it = 0
     for it in range(1, max_iter + 1):
@@ -1817,6 +1853,15 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
             lam = np.where(prior["mB"], lp + floor, lam)
             target = np.where(prior["mB"], bp, target)
         Gp = G + np.diag(lam)
+        if fused and it > 1:  # from the second pass: needs a fit to measure the noise against
+            sets, spread, deff = fused
+            ssr = max(yy - 2 * float(beta @ h) + float(beta @ G @ beta), 0.0)
+            sigma2 = deff * ssr / max(n_rows - p, 1)
+            for idx, v in sets:
+                mean = float(v @ beta[idx])
+                if mean > 0:
+                    A = np.eye(len(idx)) - np.outer(np.ones(len(idx)), v)
+                    Gp[np.ix_(idx, idx)] += sigma2 / (spread * mean) ** 2 * (A.T @ A)
         hp = h + lam * target
         try:
             R = np.linalg.cholesky(Gp).T
@@ -1898,10 +1943,19 @@ def fit_group(ds: Dataset, y, w, mult, cfg: Settings, prior=None, group=None):
     # Rows left out carry zero weight, which removes them from every sum without copying X
     args = (ds.X, y, ds.ridx, w * mult, region_spend, cfg.ridge, cfg.alpha_shrink, a0)
     unscaled = np.asarray(ds.feature_global, bool)
-    res = fit_bilinear(*args, fixed=fixed, alpha_rows=alpha_rows, groups=groups, unscaled=unscaled)
+    fused = None
+    if ds.feature_group and cfg.family_spread > 0:
+        usd = ds.feature_stats["spend_usd"].to_numpy(float)
+        sets = []
+        for g in sorted(set(ds.feature_group.values())):
+            idx = np.array([j for j, f in enumerate(ds.features) if ds.feature_group.get(f) == g])
+            sets.append((idx, usd[idx] / max(usd[idx].sum(), 1e-12)))
+        deff = float(m.sum()) / max(len(np.unique(ds.account[m])), 1)  # rows per account
+        fused = (sets, cfg.family_spread, deff)
+    res = fit_bilinear(*args, fixed=fixed, alpha_rows=alpha_rows, groups=groups, unscaled=unscaled, fused=fused)
     if prior is not None:
         res = fit_bilinear(*args, alpha_start=res["alpha"], beta_init=res["beta"], prior=prior, fixed=fixed,
-                           alpha_rows=alpha_rows, groups=groups, unscaled=unscaled)
+                           alpha_rows=alpha_rows, groups=groups, unscaled=unscaled, fused=fused)
     alpha = np.where(region_spend > 0, res["alpha"], np.nan)  # Region absent from this sample
     beta = res["beta"]
     if cfg.other_level == "account":
@@ -2067,6 +2121,10 @@ def cross_validate(ds: Dataset, cfg: Settings, w, priors=None) -> dict:
         wb = account_wape(ds.account[other], y[other], pb[other])
         out[g] = {"other_wape_model": wm, "other_wape_baseline": wb,
                   "improvement": (1 - wm / wb) if wb and wb > 0 else float("nan")}
+        for b in ("EC2", "S3"):  # the reported buckets on held-out accounts too
+            mb = ds.bucket == b
+            out[g][f"{b.lower()}_wape_holdout"] = account_wape(ds.account[mb], y[mb], pm[mb]) \
+                if mb.any() and y[mb].sum() > 0 else float("nan")
     return out
 
 
@@ -2269,8 +2327,9 @@ def print_summary(ds: Dataset, validation: dict, cfg: Settings):
     print(f"Improvement on the baseline: {pct(acc['improvement_vs_baseline'])} [{ok(acc['passes_improvement'])}, "
           f"target {pct(cfg.min_improvement)}]")
     for b, v in acc["calibration_wape"].items():
+        held = cv.get(f"{b.lower()}_wape_holdout")
         print(f"{b} in-sample WAPE: {pct(v)} [{ok(v is not None and v <= cfg.max_calibration_wape)}, "
-              f"target under {pct(cfg.max_calibration_wape)}]")
+              f"target under {pct(cfg.max_calibration_wape)}]" + (f"; on held-out accounts {pct(held)}" if held is not None else ""))
     if acc["low_confidence_features"]:
         print("Low-confidence services: " + ", ".join(acc["low_confidence_features"]))
 
@@ -2279,16 +2338,18 @@ def print_summary(ds: Dataset, validation: dict, cfg: Settings):
 # Diagnose command
 # ---------------------------------------------------------------------------
 
-DIAGNOSE_SPECS = [  # label, components, cross-bucket copies, multipliers from, Other fitted by, Other's own
-    #                  multipliers, EC2 instances by (unit), EC2 instances split by
-    ("whole services, Other multipliers", False, False, "EC2,S3", "row", True, "usd", "component"),
-    ("components, Other multipliers", True, True, "EC2,S3", "row", True, "usd", "component"),
-    ("same, Other by account", True, True, "EC2,S3", "account", True, "usd", "component"),
-    ("shared multipliers from EC2 and S3", True, True, "EC2,S3", "account", False, "usd", "component"),
-    ("shared multipliers, EC2 in dollars", True, True, "all", "row", False, "usd", "component"),
-    ("same, EC2 in normalized hours", True, True, "all", "row", False, "hours", "component"),
-    ("same, EC2 by instance family", True, True, "all", "row", False, "usd", "family"),
+DIAGNOSE_SPECS = [  # label, settings that differ from the defaults
+    ("whole services, Other multipliers", {"components": False, "cross_bucket": False, "alpha_buckets": "EC2,S3",
+                                           "split_alpha": True}),
+    ("components, Other multipliers", {"alpha_buckets": "EC2,S3", "split_alpha": True}),
+    ("shared multipliers, EC2 in dollars", {}),
+    ("same, EC2 in normalized hours", {"ec2_unit": "hours"}),
+    ("same, EC2 by instance family", {"ec2_split": "family", "family_spread": 0.0}),
+    ("same, families pulled to component", {"ec2_split": "family"}),
 ]
+DIAGNOSE_KEYS = ("components", "cross_bucket", "alpha_buckets", "other_level", "split_alpha", "ec2_unit", "ec2_split",
+                 "family_spread")
+PREPARE_KEYS = ("components", "cross_bucket", "other_level", "split_alpha", "ec2_unit", "ec2_split")
 DIAGNOSE_POWERS = (1.0, 0.5, 0.0)
 
 
@@ -2356,61 +2417,67 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
                 "list $ per normalized hour: " + ", ".join(f"{c} {r.u / r.h:.4f}" for c, r in hc.iterrows()))
 
     # 2. The same data fitted several ways
-    say("\n2. Fit options (in-sample WAPE of account totals; holdout = Other bucket on held-out accounts)")
-    say(f"   {'features':<36}{'weights':>8}{'EC2':>7}{'S3':>7}{'Other':>7}{'holdout':>9}{'baseline':>9}{'gain':>7}")
-    results, best, best_comp = [], None, None
+    say("\n2. Fit options (in-sample WAPE of account totals; EC2 out and holdout: on held-out accounts, holdout = Other)")
+    say(f"   {'features':<36}{'weights':>8}{'EC2':>7}{'EC2 out':>9}{'S3':>7}{'Other':>7}{'holdout':>9}{'baseline':>9}{'gain':>7}")
+    best, best_comp, family_view = None, None, None
     has_components = "component" in sm and (sm["component"] != "").any()
-    prepared = {}
     has_hours = "normalized_hours" in spend and float(spend["normalized_hours"].fillna(0).sum()) > 0
     has_family = "family" in spend and (_cat(spend["family"], _text) != "").any()
-    family_view = None  # EC2 coefficients by instance family, without the dataset (memory)
-    for label, comp, cross, alpha_from, level, split, unit, ec2_split in DIAGNOSE_SPECS:
-        if comp and not has_components:
+    defaults = {k: getattr(Settings(), k) for k in DIAGNOSE_KEYS}
+
+    def better(new, old):  # best on held-out Other accounts; within half a point, best on held-out EC2
+        if old is None:
+            return True
+        if abs(new["score"] - old["score"]) <= 0.005:
+            return new["ec2_out"] < old["ec2_out"]
+        return new["score"] > old["score"]
+
+    prepared = {}
+    for label, overrides in DIAGNOSE_SPECS:
+        spec = defaults | overrides
+        if spec["components"] and not has_components:
             say(f"   {label:<36} skipped: spend.csv has no component column (rerun pull)")
             continue
-        if unit == "hours" and not has_hours:
+        if spec["ec2_unit"] == "hours" and not has_hours:
             say(f"   {label:<36} skipped: spend.csv has no normalized hours (rerun pull with --skip-carbon)")
             continue
-        if ec2_split == "family" and not has_family:
+        if spec["ec2_split"] == "family" and not has_family:
             say(f"   {label:<36} skipped: spend.csv has no instance families (rerun pull with --skip-carbon)")
             continue
-        key = (comp, cross, level, split, unit, ec2_split)
+        key = tuple(spec[k] for k in PREPARE_KEYS)
         if key not in prepared:
-            prepared.clear()  # one prepared dataset at a time, besides the best one
-            prepared[key] = prepare(carbon, spend, replace(cfg, components=comp, cross_bucket=cross, other_level=level,
-                                                           split_alpha=split, ec2_unit=unit, ec2_split=ec2_split))
+            prepared.clear()  # one prepared dataset at a time, besides the best ones
+            prepared[key] = prepare(carbon, spend, replace(cfg, **{k: spec[k] for k in PREPARE_KEYS}))
         ds = prepared[key]
         for power in DIAGNOSE_POWERS:
-            c = replace(cfg, components=comp, cross_bucket=cross, weight_power=power, bootstrap=0,
-                        alpha_buckets=alpha_from, other_level=level, split_alpha=split, ec2_unit=unit,
-                        ec2_split=ec2_split)
+            c = replace(cfg, **spec, weight_power=power, bootstrap=0)
             w = _weights(ds, c)
             full = np.ones(len(ds.row_spend))
             fits = {g: fit_group(ds, y, w, full, c) for g, y in ds.targets.items()}
             cal = calibration(ds, fits, ("EC2", "S3", "Other"))
             cv = cross_validate(ds, c, w)["total_lbm"]
-            results.append((label, power, cv))
-            score = cv["improvement"] if np.isfinite(cv["improvement"]) else -1e9
-            if best is None or score > best[0]:
-                best = (score, label, power, ds, fits, c)
-            if comp and (best_comp is None or score > best_comp[0]):
-                best_comp = (score, label, power, ds, fits, c)
-            if ec2_split == "family" and (family_view is None or score > family_view["score"]):
-                family_view = _ec2_view(ds, fits) | {"score": score, "power": power, "label": label}
-            del fits
-            say(f"   {label:<36}{power:8.1f}{pct(cal.get('EC2')):>7}{pct(cal.get('S3')):>7}{pct(cal.get('Other')):>7}"
-                f"{pct(cv['other_wape_model']):>9}{pct(cv['other_wape_baseline']):>9}{pct(cv['improvement']):>7}")
+            ec2_out = cv.get("ec2_wape_holdout", float("nan"))
+            run = {"score": cv["improvement"] if np.isfinite(cv["improvement"]) else -1e9,
+                   "ec2_out": ec2_out if np.isfinite(ec2_out) else 1e9, "label": label, "power": power,
+                   "ds": ds, "fits": fits, "cfg": c}
+            if better(run, best):
+                best = run
+            if spec["components"] and better(run, best_comp):
+                best_comp = run
+            if spec["ec2_split"] == "family" and better(run, family_view):
+                family_view = {k: v for k, v in run.items() if k not in ("ds", "fits")} | _ec2_view(ds, fits)
+            say(f"   {label:<36}{power:8.1f}{pct(cal.get('EC2')):>7}{pct(ec2_out):>9}{pct(cal.get('S3')):>7}"
+                f"{pct(cal.get('Other')):>7}{pct(cv['other_wape_model']):>9}{pct(cv['other_wape_baseline']):>9}"
+                f"{pct(cv['improvement']):>7}")
             log.info("Diagnose: %s, weight power %.1f done", label, power)
+            del fits, run
 
     # 3. Coefficients of the option that does best on held-out accounts (with components, when there are some)
-    _, label, power, ds, fits, bc = best_comp or best
-    flags = [f"--weight-power {power:g}"] + ([f"--alpha-buckets {bc.alpha_buckets}"] if bc.alpha_buckets != Settings().alpha_buckets else []) \
-        + ([f"--other-level {bc.other_level}"] if bc.other_level != Settings().other_level else []) \
-        + (["--no-cross-bucket"] if bc.components and not bc.cross_bucket else []) + ([] if bc.components else ["--no-components"]) \
-        + ([] if bc.split_alpha == Settings().split_alpha else ["--split-alpha" if bc.split_alpha else "--shared-alpha"]) \
-        + ([] if bc.ec2_unit == Settings().ec2_unit else [f"--ec2-unit {bc.ec2_unit}"]) \
-        + ([] if bc.ec2_split == Settings().ec2_split else [f"--ec2-split {bc.ec2_split}"])
-    say(f"\n3. Coefficients, best option{' with components' if best_comp else ''}: {label}, weights {power:.1f} "
+    chosen = best_comp or best
+    label, power, ds, fits, bc = (chosen[k] for k in ("label", "power", "ds", "fits", "cfg"))
+    del best, best_comp, chosen
+    flags = [f"--weight-power {power:g}"] + _fit_flags(bc)
+    say(f"\n3. Coefficients, best option: {label}, weights {power:.1f} "
         f"(kg per list-price $, at alpha = 1). To fit it: fit {' '.join(flags)}")
     by_scope = _ec2_view(ds, fits)["wape"]
     say("   EC2 in-sample WAPE by scope group: " + ", ".join(f"{g} {pct(v).strip()}" for g, v in by_scope.items()))
@@ -2442,20 +2509,42 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
             other = n + OTHER_REGION_SUFFIX
             say(f"     {n:<16}{cell(n):>12}" + (f"   |  {cell(other):>11}" if other in pos else ""))
 
-    if family_view:  # 3b. EC2 by instance family, whichever option did best
+    if family_view:  # 3b. EC2 by instance family, whichever family option did best
         v = family_view
         say(f"\n3b. EC2 by instance family ({v['label']}, weights {v['power']:.1f}): EC2 in-sample WAPE "
             + ", ".join(f"{g} {pct(x).strip()}" for g, x in v["wape"].items())
-            + ". kg per list-price $ at alpha = 1, and per normalized hour")
-        say(f"   {'feature':<30}{'share':>7}{'accts':>7}{'$/hour':>9}{'scope2':>9}{'s1+3':>9}{'total':>9}{'g/hour':>9}")
+            + f", on held-out accounts {pct(v['ec2_out']).strip()}. kg per list-price $ at alpha = 1, and per normalized hour")
+        say(f"   {'component':<18}{'feature':<28}{'share':>7}{'accts':>7}{'$/hour':>9}{'scope2':>9}{'s1+3':>9}{'total':>9}{'g/hour':>9}")
+        group_share = {}
         for f, r in v["rows"]:
+            group_share[r["group"]] = group_share.get(r["group"], 0.0) + r["share"]
+        for f, r in sorted(v["rows"], key=lambda kv: (-group_share[kv[1]["group"]], kv[1]["group"], -kv[1]["share"])):
             per_h = f"{r['usd_per_hour']:9.4f}" if r["usd_per_hour"] else f"{'':9}"
             g_h = f"{1000 * r['total'] * r['usd_per_hour']:9.2f}" if r["usd_per_hour"] else f"{'':9}"
-            say(f"   {f:<30}{pct(r['share']):>7}{r['accounts']:7d}{per_h}{r['scope2']:9.4f}{r['s13']:9.4f}{r['total']:9.4f}{g_h}")
+            say(f"   {r['group'] or '-':<18}{f:<28}{pct(r['share']):>7}{r['accounts']:7d}{per_h}{r['scope2']:9.4f}"
+                f"{r['s13']:9.4f}{r['total']:9.4f}{g_h}")
 
     # 4. Which spend explains each bucket's carbon, account by account
     lines.extend(_bucket_attribution(ds, fits, cfg))
     return "\n".join(lines)
+
+
+def _fit_flags(c: Settings) -> list:
+    """The fit flags that reproduce a diagnose option's settings."""
+    d, out = Settings(), []
+    if not c.components:
+        out.append("--no-components")
+    elif not c.cross_bucket:
+        out.append("--no-cross-bucket")
+    for key, flag in (("alpha_buckets", "--alpha-buckets"), ("other_level", "--other-level"),
+                      ("ec2_unit", "--ec2-unit"), ("ec2_split", "--ec2-split")):
+        if getattr(c, key) != getattr(d, key):
+            out.append(f"{flag} {getattr(c, key)}")
+    if c.split_alpha != d.split_alpha:
+        out.append("--split-alpha" if c.split_alpha else "--shared-alpha")
+    if c.ec2_split == "family" and c.family_spread != d.family_spread:
+        out.append(f"--family-spread {c.family_spread:g}")
+    return out
 
 
 def _ec2_view(ds: Dataset, fits: dict) -> dict:
@@ -2473,7 +2562,8 @@ def _ec2_view(ds: Dataset, fits: dict) -> dict:
         if bucket_of(f) != "EC2":
             continue
         betas = {g: fits[g][1][j] for g in fits}
-        rows.append((f, {"share": float(fst.loc[f, "share_of_bucket"]), "accounts": int(fst.loc[f, "n_accounts"]),
+        rows.append((f, {"group": (ds.feature_group or {}).get(f, ""),
+                         "share": float(fst.loc[f, "share_of_bucket"]), "accounts": int(fst.loc[f, "n_accounts"]),
                          "usd_per_hour": prices.get(f, {}).get("all"), "scope2": betas.get("scope2_lbm", float("nan")),
                          "s13": betas.get("scope1_3_lbm", float("nan")), "total": sum(betas.values())}))
     rows.sort(key=lambda kv: -kv[1]["share"])
@@ -3261,6 +3351,9 @@ def main(argv=None):
                         help="EC2 instances by list-price dollars (default) or by normalized instance-hours")
         sp.add_argument("--ec2-split", choices=["component", "family"], default=d.ec2_split,
                         help="EC2 instances by component (default) or with a coefficient per instance family")
+        sp.add_argument("--family-spread", type=float, default=d.family_spread,
+                        help="with --ec2-split family: how far families may sit from their component's average, "
+                             "as a share of it (default 0.5; 0 = fitted freely)")
         sp.add_argument("--folds", type=int, default=d.folds)
         sp.add_argument("--bootstrap", type=int, default=d.bootstrap)
         sp.add_argument("--seed", type=int, default=d.seed)
