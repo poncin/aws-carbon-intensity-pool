@@ -1227,9 +1227,9 @@ class Settings:
     min_improvement: float = 0.20
     max_calibration_wape: float = 0.10
     prior_strength: float = 1.0
-    alpha_buckets: str = "EC2,S3"  # buckets the Region multipliers are fitted on ("all": every bucket)
+    alpha_buckets: str = "all"     # buckets the Region multipliers are fitted on ("all": every bucket)
     other_level: str = "row"       # Other bucket fitted per Region row ("account": on account-month totals)
-    split_alpha: bool = True       # the Other bucket has Region multipliers of its own ("eu-west-1@Other")
+    split_alpha: bool = False      # the Other bucket has Region multipliers of its own ("eu-west-1@Other")
     regional: bool = True          # Bedrock services get a coefficient per Region
     components: bool = True      # EC2 and S3 split into usage components, when spend.csv has them
     cross_bucket: bool = True    # EC2 volumes, transfer and NAT also get a coefficient in the Other bucket
@@ -2084,6 +2084,7 @@ def run_fit(ds: Dataset, cfg: Settings, out_dir: Path, prior_doc: dict | None = 
         "features": ds.features,
         "feature_bucket": dict(zip(ds.features, ds.feature_bucket)),
         "feature_accounts": {f: int(fstats.loc[f, "n_accounts"]) for f in ds.features},
+        "feature_spend": {f: round(float(fstats.loc[f, "spend_usd"]), 2) for f in ds.features},
         "feature_global_only": dict(zip(ds.features, map(bool, ds.feature_global))),
         "service_mix": ds.service_mix or {},
         "regions": ds.regions,
@@ -2230,7 +2231,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
     flags = [f"--weight-power {power:g}"] + ([f"--alpha-buckets {bc.alpha_buckets}"] if bc.alpha_buckets != Settings().alpha_buckets else []) \
         + ([f"--other-level {bc.other_level}"] if bc.other_level != Settings().other_level else []) \
         + (["--no-cross-bucket"] if bc.components and not bc.cross_bucket else []) + ([] if bc.components else ["--no-components"]) \
-        + ([] if bc.split_alpha == Settings().split_alpha else ["--shared-alpha" if not bc.split_alpha else ""])
+        + ([] if bc.split_alpha == Settings().split_alpha else ["--split-alpha" if bc.split_alpha else "--shared-alpha"])
     say(f"\n3. Coefficients, best option{' with components' if best_comp else ''}: {label}, weights {power:.1f} "
         f"(kg per list-price $, at alpha = 1). To fit it: fit {' '.join(flags)}")
     say(f"   {'feature':<36}{'bucket':<11}{'share':>7}{'accts':>7}{'scope2':>9}{'s1+3':>9}{'total':>9}")
@@ -2368,7 +2369,8 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
         region, service = norm_region(line["region"]), str(line["service"]).strip()
         spend = float(line["monthly_spend_usd"])
         row = {"region": region, "service": service, "monthly_spend_usd": spend}
-        regional = {f.split("/", 1)[1]: f for f in feats if "/" in f and f.split("/", 1)[0] == service}
+        pooled_names = sorted(set().union(*(gp.get("prior_only_services", {}) for gp in model["groups"].values())))
+        regional = {f.split("/", 1)[1]: f for f in [*feats, *pooled_names] if "/" in f and f.split("/", 1)[0] == service}
         named = {r: f for r, f in regional.items() if r != REGIONAL_OTHER}
         mixture = None  # for a per-Region service in a Region without its own: a Region drawn per bootstrap draw
         if service not in bases and region in regional:  # a service with a coefficient per Region
@@ -2382,8 +2384,10 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
             parts = list(zip(named.values(), w))
             nd0 = len(next(iter(model["groups"].values()))["beta_draws"])
             mixture = rng.choice(len(parts), size=nd0, p=w) if nd0 else None
-            kgs = ", ".join(f"{r} {sum(gp['beta'][feats[f]] for gp in model['groups'].values()):.2f}"
-                            for r, f in named.items())
+            def kg_per_usd(f):
+                return sum(gp["beta"][feats[f]] if f in feats else gp.get("prior_only_services", {}).get(f, {}).get("beta", 0.0)
+                           for gp in model["groups"].values())
+            kgs = ", ".join(f"{r} {kg_per_usd(f):.2f}" for r, f in named.items())
             warn(f"'{service}' has no coefficient of its own in {region}; using your Regions' spend-weighted average "
                  f"({kgs} kg per $ at multiplier 1): AWS's figure there may be far from it")
         elif service not in bases and REGIONAL_OTHER in regional:
@@ -2410,23 +2414,31 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
                 dw = (mixture == k).astype(float) if mixture is not None else weight  # weight of each draw
                 own = [f for f in feats if feature_base(f) == base]  # one per bucket it is reported in
                 extra = [s for s in pooled if feature_base(s) == base and s not in feats]
-                used = own
+                used = [(f, 1.0) for f in own]
                 if not own and not extra:
-                    if bucket_of(base) == "Other" and LONG_TAIL in feats:
-                        used = [LONG_TAIL]
+                    bucket = bucket_of(base)
+                    if bucket == "Other" and LONG_TAIL in feats:
+                        used = [(LONG_TAIL, 1.0)]
                         sources.add("long tail")
                         warn(f"'{base}' has no coefficient of its own; using {LONG_TAIL}")
+                    elif bucket == "Other":  # no long tail either: the Other bucket's average, by spend
+                        same = [f for f in feats if model["feature_bucket"][f] == "Other" and not regionless.get(f)]
+                        if not same:
+                            raise SystemExit(f"Unknown service '{base}' and no Other coefficient to fall back on")
+                        sp = np.array([model.get("feature_spend", {}).get(f, 1.0) for f in same], float)
+                        used = list(zip(same, sp / sp.sum()))
+                        sources.add("bucket average")
+                        warn(f"'{base}' has no coefficient of its own; using your Other services' average, by spend")
                     else:
-                        bucket = bucket_of(base)
                         known = sorted({feature_base(f) for f in feats if model["feature_bucket"][f] == bucket}
                                        | set(s for s in mixes if bucket_of(s) == bucket))
                         raise SystemExit(f"Unknown service '{base}' for bucket {bucket}; use one of {known}")
-                for f in used:
+                for f, share in used:
                     j = feats[f]
-                    add(f, weight * p["beta"][j], dw * np.array([d[j] for d in p["beta_draws"]], float),
+                    add(f, weight * share * p["beta"][j], dw * share * np.array([d[j] for d in p["beta_draws"]], float),
                         regionless.get(f))
                     line_features.add(f)
-                    sources.add("own" if f != LONG_TAIL else "long tail")
+                    sources.add("own" if f != LONG_TAIL and len(used) == 1 else ("long tail" if f == LONG_TAIL else "bucket average"))
                 for s in extra:
                     q = pooled[s]
                     add(s, weight * q["beta"], dw * q["beta"] * np.exp(rng.normal(0, q["log_sd"], nd)),
@@ -2454,7 +2466,7 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
             if nd:
                 totals = part * spend if totals is None else totals + part * spend
         row["total_kg"] = sum(row[f"{g}_kg"] for g in model["groups"])
-        row["source"] = " + ".join(s for s in ("own", "pooled", "long tail") if s in sources)
+        row["source"] = " + ".join(s for s in ("own", "pooled", "long tail", "bucket average") if s in sources)
         row["low_confidence"] = bool(line_features & low_conf)
         row["_draws"] = totals
         rows.append(row)
@@ -2973,8 +2985,10 @@ def main(argv=None):
                         help="buckets the Region multipliers are fitted on, e.g. EC2,S3 (default) or all")
         sp.add_argument("--no-regional", dest="regional", action="store_false",
                         help="one Bedrock coefficient for every Region, instead of one per Region")
+        sp.add_argument("--split-alpha", dest="split_alpha", action="store_true", default=d.split_alpha,
+                        help="Region multipliers of its own for the Other bucket (default: one for every bucket)")
         sp.add_argument("--shared-alpha", dest="split_alpha", action="store_false",
-                        help="one Region multiplier for every bucket, instead of a separate one for Other")
+                        help="one Region multiplier for every bucket (the default)")
         sp.add_argument("--other-level", choices=["account", "row"], default=d.other_level,
                         help="fit the Other bucket per Region row (default) or on account-month totals")
         sp.add_argument("--no-components", dest="components", action="store_false",

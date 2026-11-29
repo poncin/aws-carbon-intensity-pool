@@ -196,7 +196,9 @@ def test_fit_predict_export_with_components(data, tmp_path):
                             "monthly_spend_usd": [1000.0, 1000.0, 1000.0]})
     est = m.predict_project(model, project).set_index("service")
     grp, feats = model["groups"]["scope2_lbm"], model["features"]
-    alpha = lambda f: grp["alpha"][model["regions"].index("eu-west-1" + ("@Other" if m.bucket_of(f) == "Other" else ""))]
+    split = "eu-west-1@Other" in model["regions"]
+    alpha = lambda f: grp["alpha"][model["regions"].index(
+        "eu-west-1" + ("@Other" if split and m.bucket_of(f) == "Other" else ""))]
     kg = lambda f: alpha(f) * grp["beta"][feats.index(f)]  # each copy takes its own bucket's multiplier
     assert est.loc["AmazonEC2:ebs", "scope2_lbm_kg"] == pytest.approx(
         1000 * (kg("AmazonEC2:ebs") + kg("AmazonEC2:ebs@Other")))  # both buckets counted
@@ -357,7 +359,8 @@ def test_bedrock_gets_a_coefficient_per_region():
         j = ds.features.index(f"AmazonBedrock/{r}")
         assert ds.feature_global[j]  # its own coefficient per Region, so no Region multiplier on top
         assert sum(f[1][j] for f in fits.values()) == pytest.approx(kg, rel=0.1)
-    k1, k3 = ds.regions.index("eu-west-1@Other"), ds.regions.index("eu-west-3@Other")
+    other = lambda r: f"{r}@Other" if f"{r}@Other" in ds.regions else r  # with or without the Other's own
+    k1, k3 = ds.regions.index(other("eu-west-1")), ds.regions.index(other("eu-west-3"))
     true = ALPHA["eu-west-3"][0] / ALPHA["eu-west-1"][0]  # scope 2: the other services' Region ratio stays right
     assert fits["scope2_lbm"][0][k3] / fits["scope2_lbm"][0][k1] == pytest.approx(true, rel=0.2)
 
