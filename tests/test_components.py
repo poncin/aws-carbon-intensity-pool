@@ -261,7 +261,8 @@ def test_bedrock_keeps_its_own_coefficient_however_small():
                        few.assign(service="AmazonBedrockAgentCore", spend_usd=5.0),
                        few.assign(service="AmazonTinyService", spend_usd=5.0)])
     ds = m.prepare(carbon, pd.concat([spend, extra], ignore_index=True), m.Settings(bootstrap=0))
-    assert {"AmazonBedrock", "AmazonBedrockAgentCore"} <= set(ds.features)
+    bases = {f.split("/")[0] for f in ds.features}
+    assert {"AmazonBedrock", "AmazonBedrockAgentCore"} <= bases  # a coefficient of their own, per Region
     assert "AmazonTinyService" not in ds.features and m.LONG_TAIL in ds.features
 
 
@@ -313,10 +314,42 @@ def test_other_by_account_meets_carbon_reported_in_another_region():
         ds = m.prepare(carbon2, spend2, cfg)
         w = m._weights(ds, cfg)
         fits = {g: m.fit_group(ds, y, w, np.ones(len(ds.row_spend)), cfg) for g, y in ds.targets.items()}
-        j = ds.features.index("AmazonBedrock")
+        j = ds.features.index("AmazonBedrock/eu-west-3")
         return m.calibration(ds, fits, ("Other",))["Other"], sum(f[1][j] for f in fits.values()), ds.feature_global[j]
 
     wape_acc, beta_acc, regionless = fit_other("account")
     wape_row, _, _ = fit_other("row")
     assert regionless and beta_acc == pytest.approx(30.0, rel=0.05)
     assert wape_acc < 0.05 < wape_row
+
+
+def test_bedrock_gets_a_coefficient_per_region():
+    """Bedrock at 35 kg/$ in eu-west-1 and 1 kg/$ in eu-west-3, as on real data (Ireland against Frankfurt)."""
+    carbon, spend = make_data(n_accounts=200)
+    months = sorted(spend["month"].unique())
+    per = {"eu-west-1": 35.0, "eu-west-3": 1.0}
+    add_s, add_c = [], []
+    for r, kg in per.items():
+        users = sorted(spend.loc[spend["region"] == r, "account_id"].unique())[:30]
+        for a in users:
+            for mth in months:
+                add_s.append((mth, a, r, "AmazonBedrock", "", "Other", 100.0, "list"))
+                t = 100.0 * kg
+                add_c.append((mth, a, r, "Other", "v3.0.1", 0.6 * t, 0.012 * t, 0.388 * t, t))
+    spend2 = pd.concat([spend, pd.DataFrame(add_s, columns=spend.columns)], ignore_index=True)
+    extra = pd.DataFrame(add_c, columns=["month", "account_id", "region", "bucket", "model_version", "scope2_lbm_kg",
+                                         "scope1_kg", "scope3_lbm_kg", "total_lbm_kg"])
+    carbon2 = pd.concat([carbon, extra]).groupby(["month", "account_id", "region", "bucket", "model_version"],
+                                                as_index=False).sum()
+    cfg = m.Settings(bootstrap=0)
+    ds = m.prepare(carbon2, spend2, cfg)
+    assert {"AmazonBedrock/eu-west-1", "AmazonBedrock/eu-west-3"} <= set(ds.features)
+    w = m._weights(ds, cfg)
+    fits = {g: m.fit_group(ds, y, w, np.ones(len(ds.row_spend)), cfg) for g, y in ds.targets.items()}
+    for r, kg in per.items():
+        j = ds.features.index(f"AmazonBedrock/{r}")
+        assert ds.feature_global[j]  # its own coefficient per Region, so no Region multiplier on top
+        assert sum(f[1][j] for f in fits.values()) == pytest.approx(kg, rel=0.1)
+    k1, k3 = ds.regions.index("eu-west-1@Other"), ds.regions.index("eu-west-3@Other")
+    true = ALPHA["eu-west-3"][0] / ALPHA["eu-west-1"][0]  # scope 2: the other services' Region ratio stays right
+    assert fits["scope2_lbm"][0][k3] / fits["scope2_lbm"][0][k1] == pytest.approx(true, rel=0.2)

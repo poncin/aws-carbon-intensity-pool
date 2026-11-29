@@ -148,7 +148,7 @@ CROSS_BUCKET = {"AmazonEC2:ebs": "Other", "AmazonEC2:snapshot": "Other", "Amazon
 CONTRIBUTOR_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,39}$")
 REGION_RE = re.compile(r"^[a-z0-9-]+(@Other)?$")
 OTHER_REGION_SUFFIX = "@Other"  # the Other bucket's own Region multipliers
-SERVICE_RE = re.compile(r"^[A-Za-z0-9._-]+(:[a-z0-9-]+)?(@[A-Za-z0-9]+)?$")
+SERVICE_RE = re.compile(r"^[A-Za-z0-9._-]+(:[a-z0-9-]+)?(/[a-z0-9-]+)?(@[A-Za-z0-9]+)?$")
 VERSION_RE = re.compile(r"^v\d+(\.\d+)*$")
 ACCOUNT_BANDS = [(1000, "1000+"), (200, "200-999"), (50, "50-199"), (10, "10-49"), (0, "<10")]
 MIN_EXPORT_ACCOUNTS = 3     # a service or Region seen in fewer accounts is not exported
@@ -296,6 +296,10 @@ ALWAYS_OWN_RE = re.compile(r"Bedrock", re.IGNORECASE)
 # Services whose carbon does not follow the Region they are billed in (Bedrock's GPU fleet, reached through
 # cross-Region inference): no Region multiplier, like services billed in the "global" pseudo-Region
 REGIONLESS_RE = re.compile(r"Bedrock", re.IGNORECASE)
+# Services with a coefficient per Region ("AmazonBedrock/eu-west-1"): on real data Bedrock's carbon per dollar
+# ran from tens of kg in Ireland and Ohio to under 2 in Frankfurt, far beyond what a Region multiplier carries
+REGIONAL_RE = re.compile(r"Bedrock", re.IGNORECASE)
+REGIONAL_OTHER = "other-regions"  # the Regions with too little of the service's spend for their own
 LIST_BASES = ("list", "marketplace")  # marketplace: billed at the model's published per-token price
 PRICE_VALUE_MAX = 1000  # characters per Price List filter value; the API allows 1,024
 PRICE_CACHE_VERSION = 2
@@ -1224,8 +1228,9 @@ class Settings:
     max_calibration_wape: float = 0.10
     prior_strength: float = 1.0
     alpha_buckets: str = "EC2,S3"  # buckets the Region multipliers are fitted on ("all": every bucket)
-    other_level: str = "account"   # Other bucket fitted on account-month totals ("row": per Region)
+    other_level: str = "row"       # Other bucket fitted per Region row ("account": on account-month totals)
     split_alpha: bool = True       # the Other bucket has Region multipliers of its own ("eu-west-1@Other")
+    regional: bool = True          # Bedrock services get a coefficient per Region
     components: bool = True      # EC2 and S3 split into usage components, when spend.csv has them
     cross_bucket: bool = True    # EC2 volumes, transfer and NAT also get a coefficient in the Other bucket
 
@@ -1418,6 +1423,37 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
             m_row, a_row, r_row = (np.concatenate([v, v[ii]]) for v in (m_row, a_row, r_row))
             usd = np.concatenate([usd, usd[ii]])
     NB, NR, NA = len(BUCKETS), len(r_cat.categories), len(a_cat.categories)
+
+    # Regional services: one feature per Region holding at least 2% of their spend in 3 accounts or more
+    if cfg.regional:
+        region_names = np.asarray(r_cat.categories, object)
+        for i, f in enumerate(list(names)):
+            if f == LONG_TAIL or bucket_of(f) != "Other" or not REGIONAL_RE.search(f):
+                continue
+            rows = np.flatnonzero(f_row == i)
+            if not len(rows):
+                continue
+            usd_r = np.bincount(r_row[rows], weights=usd[rows], minlength=NR)
+            acc_r = np.bincount(np.unique(r_row[rows].astype(np.int64) * NA + a_row[rows]) // NA, minlength=NR)
+            own = (usd_r >= 0.02 * usd_r.sum()) & (acc_r >= 3)
+            lut = np.full(NR, -1, np.int32)
+            for rc in np.flatnonzero(usd_r > 0):
+                name = f"{f}/{region_names[rc] if own[rc] else REGIONAL_OTHER}"
+                if name not in fidx:
+                    fidx[name] = len(names)
+                    names.append(name)
+                lut[rc] = fidx[name]
+            f_row[rows] = lut[r_row[rows]]
+            sh = {}
+            for rc in np.flatnonzero(usd_r > 0):
+                sh[names[lut[rc]]] = sh.get(names[lut[rc]], 0.0) + float(usd_r[rc] / usd_r.sum())
+            service_mix[f] = {k: round(v, 6) for k, v in sh.items()}
+        used = np.unique(f_row)  # drop the features now spread over their Regions
+        remap = np.full(len(names), -1, np.int32)
+        remap[used] = np.arange(len(used))
+        names, f_row = [names[i] for i in used], remap[f_row]
+        fidx = {f: i for i, f in enumerate(names)}
+
     key = ((m_row.astype(np.int64) * NA + a_row) * NR + r_row) * NB + b_row
     ukey, row_of = np.unique(key, return_inverse=True)
     del key, m_row, b_row, r_row
@@ -1528,7 +1564,7 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         regions=regions,
         features=features,
         feature_bucket=fstats["bucket"].tolist(),
-        feature_global=[bool(global_only.get(f, False)) or (cfg.other_level == "account" and bucket_of(f) == "Other"
+        feature_global=[bool(global_only.get(f, False)) or (bucket_of(f) == "Other" and f != LONG_TAIL
                                                              and bool(REGIONLESS_RE.search(feature_base(f))))
                         for f in features],
         feature_stats=fstats.drop(columns=["bucket_order", "is_tail"]),
@@ -1565,7 +1601,7 @@ def _prior_offsets(alpha, beta, prior):
 
 def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
                  alpha_start=None, beta_init=None, prior=None, fixed=None, alpha_rows=None, groups=None,
-                 max_iter=100, tol=1e-6):
+                 unscaled=None, max_iter=100, tol=1e-6):
     """Alternating non-negative least squares for y ~ alpha[ridx] * (X @ beta).
 
     Without a prior, beta is shrunk lightly towards the pooled intensity and alpha towards the
@@ -1577,6 +1613,7 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
     where they run), while the services are fitted on every row. `groups` = (group per Region, group per
     service) for multipliers that only meet their own services (the Other bucket's): each group's
     multipliers are normalized on their own, since its scale and its services' cannot be told apart.
+    Services marked `unscaled` take no multiplier: y ~ alpha * (X_s @ beta_s) + X_u @ beta_u.
     """
     n_regions, p = len(region_spend), X.shape[1]
     fixed = np.zeros(n_regions, bool) if fixed is None else np.asarray(fixed, bool)
@@ -1611,6 +1648,7 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
         elif alpha_rows is not None:
             Ga[r], ha[r] = Gr[r], hr[r]
         del Xm, Xw
+    unsc = np.zeros(p, bool) if unscaled is None else np.asarray(unscaled, bool)
     G = np.zeros((p, p))
     it = 0
     for it in range(1, max_iter + 1):
@@ -1618,8 +1656,9 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
             u, o = _prior_offsets(alpha, beta, prior)
 
         # beta step: weighted NNLS with a per-service penalty
-        G = np.einsum("r,rij->ij", alpha * alpha, Gr)
-        h = alpha @ hr
+        S = np.where(unsc[None, :], 1.0, alpha[:, None])  # each Region's scale for each service
+        G = np.einsum("ri,rj,rij->ij", S, S, Gr) if unsc.any() else np.einsum("r,rij->ij", alpha * alpha, Gr)
+        h = np.einsum("ri,ri->i", S, hr)
         denom = float(G.sum())  # sum of w * (alpha * row spend)^2
         beta0 = float(h.sum()) / denom if denom > 0 else 0.0
         diag = np.diag(G).copy()
@@ -1640,8 +1679,9 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
         beta_new, _ = nnls(R, np.linalg.solve(R.T, hp), maxiter=50 * p)
 
         # alpha step: closed form per Region, shrunk towards its prior
-        num = ha @ beta_new
-        den = np.einsum("rij,i,j->r", Ga, beta_new, beta_new)
+        bs, bu = np.where(unsc, 0.0, beta_new), np.where(unsc, beta_new, 0.0)
+        num = ha @ bs - np.einsum("rij,i,j->r", Ga, bs, bu)
+        den = np.einsum("rij,i,j->r", Ga, bs, bs)
         kappa = alpha_shrink * float(np.median(den[den > 0])) if (den > 0).any() else 0.0
         a_target, kap = ec2_prior.copy(), np.full(n_regions, kappa)
         if prior is not None:
@@ -1654,7 +1694,7 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
 
         # normalization: spend-weighted mean of the real Regions' alpha = 1, per group
         k_r, k_f = group_scale(alpha_new)
-        alpha_new, beta_new = np.where(fixed, 1.0, alpha_new / k_r), beta_new * k_f
+        alpha_new, beta_new = np.where(fixed, 1.0, alpha_new / k_r), np.where(unsc, beta_new, beta_new * k_f)
         change = max(_rel_change(alpha_new, alpha), _rel_change(beta_new, beta))
         alpha, beta = alpha_new, beta_new
         if change < tol:
@@ -1711,10 +1751,11 @@ def fit_group(ds: Dataset, y, w, mult, cfg: Settings, prior=None, group=None):
                   np.array([b == "Other" for b in ds.feature_bucket], int))
     # Rows left out carry zero weight, which removes them from every sum without copying X
     args = (ds.X, y, ds.ridx, w * mult, region_spend, cfg.ridge, cfg.alpha_shrink, a0)
-    res = fit_bilinear(*args, fixed=fixed, alpha_rows=alpha_rows, groups=groups)
+    unscaled = np.asarray(ds.feature_global, bool)
+    res = fit_bilinear(*args, fixed=fixed, alpha_rows=alpha_rows, groups=groups, unscaled=unscaled)
     if prior is not None:
         res = fit_bilinear(*args, alpha_start=res["alpha"], beta_init=res["beta"], prior=prior, fixed=fixed,
-                           alpha_rows=alpha_rows, groups=groups)
+                           alpha_rows=alpha_rows, groups=groups, unscaled=unscaled)
     alpha = np.where(region_spend > 0, res["alpha"], np.nan)  # Region absent from this sample
     beta = res["beta"]
     if cfg.other_level == "account":
@@ -2326,9 +2367,14 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
         region, service = norm_region(line["region"]), str(line["service"]).strip()
         spend = float(line["monthly_spend_usd"])
         row = {"region": region, "service": service, "monthly_spend_usd": spend}
-        if service in mixes and service not in bases:  # a whole service, fitted as components
+        regional = {f.split("/", 1)[1]: f for f in feats if "/" in f and f.split("/", 1)[0] == service}
+        if service not in bases and region in regional:  # a service with a coefficient per Region
+            parts = [(regional[region], 1.0)]
+        elif service not in bases and REGIONAL_OTHER in regional:
+            parts = [(regional[REGIONAL_OTHER], 1.0)]
+        elif service in mixes and service not in bases:  # components, or Regions, by your own mix
             parts = list(mixes[service].items())
-            warn(f"'{service}' split by your own mix of components ({', '.join(c for c, _ in parts)}); "
+            warn(f"'{service}' split by your own mix ({', '.join(c for c, _ in parts)}); "
                  "give those lines instead for a closer estimate")
         else:
             parts = [(service, 1.0)]
@@ -2908,10 +2954,12 @@ def main(argv=None):
                         help="0 = plain least squares (large rows count most), 1 = every row counts alike")
         sp.add_argument("--alpha-buckets", default=d.alpha_buckets,
                         help="buckets the Region multipliers are fitted on, e.g. EC2,S3 (default) or all")
+        sp.add_argument("--no-regional", dest="regional", action="store_false",
+                        help="one Bedrock coefficient for every Region, instead of one per Region")
         sp.add_argument("--shared-alpha", dest="split_alpha", action="store_false",
                         help="one Region multiplier for every bucket, instead of a separate one for Other")
         sp.add_argument("--other-level", choices=["account", "row"], default=d.other_level,
-                        help="fit the Other bucket on account-month totals (default) or per Region row")
+                        help="fit the Other bucket per Region row (default) or on account-month totals")
         sp.add_argument("--no-components", dest="components", action="store_false",
                         help="fit EC2 and S3 as whole services, not by usage component")
         sp.add_argument("--no-cross-bucket", dest="cross_bucket", action="store_false",
