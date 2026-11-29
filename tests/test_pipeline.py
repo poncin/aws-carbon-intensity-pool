@@ -84,10 +84,12 @@ def test_pool_recovers_true_intensities(pool):
     errors = []
     for g, grp in prior["scope_groups"].items():
         for s, e in grp["services"].items():
-            regions = ["global"] if e.get("global_only") else list(grp["regions"])
+            other = m.bucket_of(s) == "Other"  # the Other bucket's services meet its own multipliers
+            regions = ["global"] if e.get("global_only") else [r for r in grp["regions"] if r.endswith("@Other") == other]
             for r in regions:
                 a = 0.0 if r == "global" else grp["regions"][r]["log_alpha"]
-                errors.append(abs(e["log_beta"] + a - np.log(truth["alpha"][g][r] * truth["beta"][g][s] * level)))
+                true = truth["alpha"][g][r.split("@")[0]] * truth["beta"][g][s] * level
+                errors.append(abs(e["log_beta"] + a - np.log(true)))
     assert np.exp(np.median(errors)) - 1 < 0.10
 
 

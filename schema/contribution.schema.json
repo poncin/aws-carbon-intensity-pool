@@ -117,7 +117,7 @@
         "regions": {
           "type": "object",
           "propertyNames": {
-            "pattern": "^[a-z0-9-]+$",
+            "pattern": "^[a-z0-9-]+(@Other)?$",
             "not": {
               "const": "global"
             }

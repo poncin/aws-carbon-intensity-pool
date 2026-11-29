@@ -195,14 +195,14 @@ def test_fit_predict_export_with_components(data, tmp_path):
     project = pd.DataFrame({"region": ["eu-west-1"] * 3, "service": ["AmazonEC2", "AmazonEC2:ebs", "AmazonRDS"],
                             "monthly_spend_usd": [1000.0, 1000.0, 1000.0]})
     est = m.predict_project(model, project).set_index("service")
-    a = (model["groups"]["scope2_lbm"]["alpha"][model["regions"].index("eu-west-1")])
-    feats = model["features"]
-    ebs = sum(model["groups"]["scope2_lbm"]["beta"][feats.index(f)] for f in ("AmazonEC2:ebs", "AmazonEC2:ebs@Other"))
-    assert est.loc["AmazonEC2:ebs", "scope2_lbm_kg"] == pytest.approx(a * ebs * 1000)  # both buckets counted
+    grp, feats = model["groups"]["scope2_lbm"], model["features"]
+    alpha = lambda f: grp["alpha"][model["regions"].index("eu-west-1" + ("@Other" if m.bucket_of(f) == "Other" else ""))]
+    kg = lambda f: alpha(f) * grp["beta"][feats.index(f)]  # each copy takes its own bucket's multiplier
+    assert est.loc["AmazonEC2:ebs", "scope2_lbm_kg"] == pytest.approx(
+        1000 * (kg("AmazonEC2:ebs") + kg("AmazonEC2:ebs@Other")))  # both buckets counted
     mix = model["service_mix"]["AmazonEC2"]
-    whole = sum(sh * sum(model["groups"]["scope2_lbm"]["beta"][feats.index(f)]
-                         for f in feats if m.feature_base(f) == c) for c, sh in mix.items())
-    assert est.loc["AmazonEC2", "scope2_lbm_kg"] == pytest.approx(a * whole * 1000)
+    whole = sum(sh * sum(kg(f) for f in feats if m.feature_base(f) == c) for c, sh in mix.items())
+    assert est.loc["AmazonEC2", "scope2_lbm_kg"] == pytest.approx(whole * 1000)
     assert est.loc["AmazonEC2", "total_kg_p5"] < est.loc["AmazonEC2", "total_kg"] < est.loc["AmazonEC2", "total_kg_p95"]
 
     out = tmp_path / "contributions" / "v3.0.1" / "acme-test.json"
@@ -217,8 +217,9 @@ def test_diagnose_compares_the_options(data):
     report = m.diagnose(carbon, spend, m.Settings(folds=3))
     for label, *_ in m.DIAGNOSE_SPECS:
         assert report.count(label) >= 3
-    best = report.split("best option with components: ")[1].split(",")[0]
-    assert best in ("components + EC2 extras in Other", "same")  # the copies win; multipliers tie here
+    best = report.split("best option with components: ")[1]
+    assert any(best.startswith(label) for label, comp, *_ in m.DIAGNOSE_SPECS if comp)
+    assert "(EC2, S3 | Other)" in report or "shared" in best
     assert "AmazonEC2 spend by component" in report and "AmazonEC2:ebs@Other" in report
 
 
@@ -280,14 +281,15 @@ def test_region_multipliers_from_ec2_and_s3_resist_carbon_reported_elsewhere():
     carbon2 = pd.concat([carbon, extra], ignore_index=True)
     spend2 = pd.concat([spend, bedrock], ignore_index=True)
 
-    def ratio(alpha_buckets):
-        cfg = m.Settings(bootstrap=0, weight_power=0.5, alpha_buckets=alpha_buckets)
+    def ratio(alpha_buckets, split=True):
+        cfg = m.Settings(bootstrap=0, weight_power=0.5, alpha_buckets=alpha_buckets, split_alpha=split)
         ds = m.prepare(carbon2, spend2, cfg)
         w = m._weights(ds, cfg)
         a = m.fit_group(ds, ds.targets["scope1_3_lbm"], w, np.ones(len(ds.row_spend)), cfg)[0]
         return a[ds.regions.index("eu-west-3")] / a[ds.regions.index("eu-west-1")]  # truth: 1.0
 
-    assert abs(ratio("EC2,S3") - 1) < 0.1 < abs(ratio("all") - 1)
+    assert abs(ratio("EC2,S3", split=False) - 1) < 0.1 < abs(ratio("all", split=False) - 1)
+    assert abs(ratio("all") - 1) < 0.1  # split multipliers: Other's own absorb it, EC2's stay right
 
 
 def test_other_by_account_meets_carbon_reported_in_another_region():
