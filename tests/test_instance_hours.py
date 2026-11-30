@@ -142,11 +142,11 @@ def test_diagnose_scores_families_on_held_out_accounts():
     logging.disable(logging.NOTSET)
     assert "EC2 instances in normalized hours: 100% of their spend" in report
     rows = {line[3:39].strip(): line for line in report.splitlines()
-            if line.startswith(("   components, Other's own multipliers", "   same, Xen apart, families pulled"))}
+            if line.startswith(("   components, Other's own multipliers", "   same, Xen apart, by family age"))}
     ec2_out = lambda label: float(rows[label][54:63].strip().rstrip("%"))  # held-out EC2 column
-    assert ec2_out("same, Xen apart, families pulled") < 0.2 * ec2_out("components, Other's own multipliers")
+    assert ec2_out("same, Xen apart, by family age") < 0.2 * ec2_out("components, Other's own multipliers")
     assert "3b. EC2 by instance family or launch period" in report  # m7a apart, as a family or a launch period
-    assert "compute           AmazonEC2:m7a" in report or "compute           AmazonEC2:compute-from2023" in report
+    assert any(f"compute           AmazonEC2:{x}" in report for x in ("m7a", "compute-from2023", "compute-age2-5"))
 
 
 def test_a_coefficient_per_family_when_carbon_per_hour_differs_between_families():

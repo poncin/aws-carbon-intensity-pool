@@ -58,7 +58,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -174,6 +174,15 @@ LAUNCH_YEARS = {
 }
 GENERATION_YEARS = {1: 2008, 2: 2013, 3: 2013, 4: 2015, 5: 2018, 6: 2021, 7: 2023, 8: 2024}
 LAUNCH_PERIODS = ((2016, "to2016"), (2019, "2017-19"), (2022, "2020-22"), (9999, "from2023"))
+
+
+AGE_BRACKETS = ((1, "age0-1"), (5, "age2-5"), (8, "age6-8"), (10 ** 6, "age9up"))  # years since the family's launch
+
+
+def age_bracket(age: int) -> str:
+    """A family's age when its hours run, from its launch year: 0-1 years while its fleet fills, 2-5 mid-life,
+    6-8 as its first racks pass AWS's 6-year write-off, 9 and more for old fleets winding down."""
+    return next(label for last, label in AGE_BRACKETS if max(age, 0) <= last)
 
 
 def launch_year(family) -> int | None:
@@ -1479,7 +1488,7 @@ class Settings:
     components: bool = True      # EC2 and S3 split into usage components, when spend.csv has them
     cross_bucket: bool = True    # EC2 volumes, transfer and NAT also get a coefficient in the Other bucket
     ec2_unit: str = "usd"        # EC2 instances by list-price dollars ("hours": by normalized instance-hours)
-    ec2_split: str = "component"  # EC2 instances by component ("family": a coefficient per instance family)
+    ec2_split: str = "component"  # EC2 instances by component; "family", "launch" (period) or "age" (at use)
     ec2_era: bool = True          # Xen-era instance families apart from Nitro ones, in each component ("-xen")
     exclude_regions: str = "me-south-1"  # nonfunctional Regions, left out of the fit (comma-separated)
     period_months: int = 0        # EC2 instance coefficients per period of this many months (amortization test)
@@ -1575,6 +1584,50 @@ def _text(v) -> str:
     return "" if v is None or (isinstance(v, float) and math.isnan(v)) else str(v)
 
 
+def _age_components(spend: pd.DataFrame, cfg: Settings):
+    """Instance usage split by its family's age when the hours ran, within each component ("compute-r-age6-8"):
+    an m5 hour of 2024 and of 2026 fall in different brackets. Brackets with too little spend or too few
+    accounts keep their component."""
+    fam, comp, mon = _cat(spend["family"], _text), spend["component"], spend["month"]
+    ec2 = (spend["service"] == "AmazonEC2").to_numpy()
+    fc, cc, mc = (x.cat.codes.to_numpy().astype(np.int64) for x in (fam, comp, mon))
+    fcats, ccats, mcats = list(fam.cat.categories), list(comp.cat.categories), [str(x) for x in mon.cat.categories]
+    wf, wm = len(fcats) + 1, len(mcats) + 1
+    uk, inv = np.unique(np.where(ec2, (cc * wf + fc + 1) * wm + mc + 1, cc * wf * wm), return_inverse=True)
+    cand, base = [], {}
+    for k in uk:
+        mpart, rest = k % wm, k // wm
+        c, f = ccats[rest // wf], (fcats[rest % wf - 1] if rest % wf else "")
+        mth = mcats[mpart - 1] if mpart else ""
+        y = launch_year(f) if f and is_instance_component(c) and c != "xen" else None
+        label = f"{c}-{age_bracket(int(mth[:4]) - y)}" if y is not None and re.fullmatch(r"\d{4}-\d{2}", mth[:7]) else c
+        cand.append(label)
+        base[label] = c
+    return _keep_large(spend, cfg, cand, base, inv, ec2, "EC2 components by family age")
+
+
+def _keep_large(spend, cfg, cand, base, inv, ec2, what):
+    """Candidate labels per unique key -> categorical per row: a candidate keeps its own label where it holds
+    enough of EC2's spend and accounts, otherwise its base component's."""
+    names = sorted(set(cand))
+    cpos = {x: i for i, x in enumerate(names)}
+    row_cand = np.array([cpos[x] for x in cand], np.int64)[inv]
+    usd = spend["spend_usd"].to_numpy(float)
+    c_usd = np.bincount(row_cand, weights=usd, minlength=len(names))
+    ac = spend["account_id"].cat.codes.to_numpy().astype(np.int64)
+    n_acc = int(ac.max()) + 1 if len(ac) else 1
+    c_acc = np.bincount(np.unique(row_cand * n_acc + ac) // n_acc, minlength=len(names))
+    total = float(usd[ec2].sum())
+    own = {x for i, x in enumerate(names) if x != base[x] and c_usd[i] >= cfg.coverage * total
+           and c_acc[i] >= cfg.min_accounts}
+    labels = [x if x in own else base[x] for x in names]
+    cats = sorted(set(labels))
+    pos = {x: i for i, x in enumerate(cats)}
+    log.info("%s: %s", what, ", ".join(sorted(own)) or "none with enough spend")
+    return (pd.Categorical.from_codes(np.array([pos[x] for x in labels], np.int64)[row_cand], cats),
+            {x: base[x] for x in own})
+
+
 def _launch_components(spend: pd.DataFrame, cfg: Settings):
     """Instance usage split by its family's launch period within each component ("compute-r-2020-22"), where the
     component and period hold enough spend and accounts; the rest keeps its component."""
@@ -1656,8 +1709,12 @@ INSTANCE_COMPONENTS = ("compute", "compute-graviton", "compute-burst", "compute-
 def is_instance_component(c: str) -> bool:
     """compute-r, its Xen-era part compute-r-xen, or the Xen-era catch-all xen."""
     c = str(c)
-    return c in INSTANCE_COMPONENTS or c == "xen" or (c.endswith("-xen") and c[:-4] in INSTANCE_COMPONENTS) \
-        or any(c == f"{b}-{label}" for b in INSTANCE_COMPONENTS for _, label in LAUNCH_PERIODS)
+    if c in INSTANCE_COMPONENTS or c == "xen" or (c.endswith("-xen") and c[:-4] in INSTANCE_COMPONENTS):
+        return True
+    for _, label in (*LAUNCH_PERIODS, *AGE_BRACKETS):
+        if c.endswith(f"-{label}") and is_instance_component(c[: -len(label) - 1]):
+            return True
+    return False
 
 
 def _era_components(spend: pd.DataFrame) -> pd.Categorical:
@@ -1774,6 +1831,8 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         spend["component"] = _era_components(spend)  # a launch-period split already sets the old families apart
     if cfg.ec2_split == "launch" and cfg.components and "family" in spend:
         spend["component"], family_group = _launch_components(spend, cfg)
+    if cfg.ec2_split == "age" and cfg.components and "family" in spend:
+        spend["component"], family_group = _age_components(spend, cfg)
     if cfg.ec2_split == "family" and cfg.components and "family" in spend:
         spend["component"], family_group = _family_components(spend, cfg)
 
@@ -2673,6 +2732,7 @@ def run_fit(ds: Dataset, cfg: Settings, out_dir: Path, prior_doc: dict | None = 
         "region_prior": {g: {k: v for k, v in (f[2].get("region_prior") or {}).items() if k in ("k", "spread", "regions_used", "all")}
                          for g, f in own.items()},
         "component_feature": ds.component_feature or {},
+        "feature_group": ds.feature_group or {},
         "regions": ds.regions,
         "region_accounts": {r: int(n) for r, n in ds.region_accounts.items()},
         "low_confidence_features": low_conf,
@@ -2724,7 +2784,7 @@ DIAGNOSE_SPECS = [  # label, settings that differ from the defaults
     ("components, Other's own multipliers", {"ec2_era": False}),
     ("same, Xen-era instances apart", {}),
     ("same, by launch period", {"ec2_split": "launch"}),
-    ("same, Xen apart, families pulled", {"ec2_split": "family"}),
+    ("same, Xen apart, by family age", {"ec2_split": "age"}),
 ]
 DIAGNOSE_KEYS = ("components", "cross_bucket", "alpha_buckets", "other_level", "split_alpha", "ec2_unit", "ec2_split",
                  "ec2_era", "family_spread")
@@ -3328,7 +3388,7 @@ def read_project(path: Path, model: dict) -> pd.DataFrame:
     return calculator_project(path, model)
 
 
-def instance_line(model: dict, region: str, instance: str, hours: float) -> tuple:
+def instance_line(model: dict, region: str, instance: str, hours: float, year: int | None = None) -> tuple:
     """An EC2 line given as an instance type and hours a month: ([(feature, share)], list-price dollars).
 
     The hours are normalized (an xlarge hour counts 8) and valued at the model's list price per normalized
@@ -3354,6 +3414,12 @@ def instance_line(model: dict, region: str, instance: str, hours: float) -> tupl
     period = launch_period(mt["family"])
     if period and f"AmazonEC2:{comp}-{period}" in cf:
         comp = f"{comp}-{period}"
+    y = launch_year(mt["family"])
+    have = [label for _, label in AGE_BRACKETS if f"AmazonEC2:{comp}-{label}" in model["features"]]
+    if y is not None and have:  # the family's age in the year asked; the nearest bracket the model has
+        want = [label for _, label in AGE_BRACKETS].index(age_bracket((year or date.today().year) - y))
+        comp = f"{comp}-" + min(have, key=lambda lb: (abs([x for _, x in AGE_BRACKETS].index(lb) - want),
+                                                     -[x for _, x in AGE_BRACKETS].index(lb)))
     feature = cf.get(f"AmazonEC2:{mt['family']}") or cf.get(f"AmazonEC2:{comp}", f"AmazonEC2:{comp}")
     nh = hours * factor
     if feature in known and feature in model["features"]:
@@ -3367,7 +3433,7 @@ def instance_line(model: dict, region: str, instance: str, hours: float) -> tupl
     return [(f, v / sum(usd.values())) for f, v in usd.items()], sum(usd.values())
 
 
-def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
+def predict_project(model: dict, project: pd.DataFrame, year: int | None = None) -> pd.DataFrame:
     """project columns: region, service (AWS product code), monthly_spend_usd (list price). An EC2 line can give
     instance (m7i.xlarge) and monthly_hours instead of service and spend."""
     feats = {f: i for i, f in enumerate(model["features"])}
@@ -3394,7 +3460,7 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
         given = None  # an instance line's features, decided by instance_line
         if instance:
             hours = float(line.get("monthly_hours", float("nan")))
-            given, spend = instance_line(model, region, instance, hours)
+            given, spend = instance_line(model, region, instance, hours, year)
             service = given[0][0] if len(given) == 1 else "AmazonEC2 (your instances' mix)"
         else:
             spend = float(line["monthly_spend_usd"])
@@ -3428,6 +3494,13 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
                  f"({kgs} kg per $ at multiplier 1): AWS's figure there may be far from it")
         elif service not in bases and REGIONAL_OTHER in regional:
             parts = [(regional[REGIONAL_OTHER], 1.0)]
+        elif service not in feats and ":" in service and any(
+                f"{feature_base(f).split(':')[0]}:{g}" == service for f, g in model.get("feature_group", {}).items()):
+            members = [f for f, g in model["feature_group"].items() if f"{feature_base(f).split(':')[0]}:{g}" == service]
+            members += [service] if service in feats else []
+            usd = np.array([model.get("feature_spend", {}).get(f, 0.0) for f in members])
+            parts = list(zip(members, usd / usd.sum() if usd.sum() > 0 else np.full(len(members), 1 / len(members))))
+            warn(f"'{service}' split by your own use of its parts ({', '.join(members)})")
         elif service in mixes and service not in bases:  # components, or Regions, by your own mix
             parts = list(mixes[service].items())
             warn(f"'{service}' split by your own mix ({', '.join(c for c, _ in parts)}); "
@@ -4044,9 +4117,10 @@ def main(argv=None):
                         help="no Other-bucket coefficient for EC2 volumes, snapshots, NAT and transfer")
         sp.add_argument("--ec2-unit", choices=["hours", "usd"], default=d.ec2_unit,
                         help="EC2 instances by list-price dollars (default) or by normalized instance-hours")
-        sp.add_argument("--ec2-split", choices=["component", "family", "launch"], default=d.ec2_split,
-                        help="EC2 instances by component (default), with a coefficient per instance family, or per "
-                             "component and family launch period (launch)")
+        sp.add_argument("--ec2-split", choices=["component", "family", "launch", "age"], default=d.ec2_split,
+                        help="EC2 instances by component (default), with a coefficient per instance family, per "
+                             "component and family launch period (launch), or per component and the family's age "
+                             "when the hours run (age: 0-1, 2-5, 6-8, 9+ years)")
         sp.add_argument("--no-grid-prior", dest="grid_prior", action="store_false",
                         help="no prior from grid intensity and price level for the Region multipliers")
         sp.add_argument("--exclude-regions", default=d.exclude_regions,
@@ -4097,6 +4171,7 @@ def main(argv=None):
     pr.add_argument("--project", required=True, type=Path, help="CSV with region, service, monthly_spend_usd; or region, instance, monthly_hours for EC2; "
                          "or an AWS Pricing Calculator CSV export")
     pr.add_argument("--out", type=Path, help="write the estimate to this CSV")
+    pr.add_argument("--year", type=int, help="year the project runs, for a model fitted by family age (default: this year)")
 
     pe = sub.add_parser("export", help="write the shareable contribution file")
     pe.add_argument("--model", default="model/model.json", type=Path)
@@ -4176,7 +4251,7 @@ def main(argv=None):
 
     elif args.cmd == "predict":
         model = json.loads(args.model.read_text())
-        est = predict_project(model, read_project(args.project, model))
+        est = predict_project(model, read_project(args.project, model), args.year)
         pd.set_option("display.width", 200)
         print(est.round(2).to_string(index=False))
         total = est.iloc[-1]
