@@ -98,7 +98,7 @@ A project's estimate applies the same formula to its forecast spend, summed over
 \hat{E} = \sum_{r} \Big( \alpha_r \sum_{s \notin U} \beta_s \, x_{r,s} + \sum_{s \in U} \beta_{s} \, x_{r,s} \Big)
 ```
 
-A whole service (`AmazonEC2`) is split by the company's own component mix. An EC2 line can give an instance type and hours instead: x = hours × size factor × the list price per normalized hour of its feature in that Region (or the all-Region price times the Region's price index), as in the fit. A Bedrock line takes its Region's coefficient; in a Region without one, the company's Regions' spend-weighted average, with a 5 to 95% band spanning them. A service without a coefficient takes `LONG_TAIL`, or the pooled value when a prior is used. A Region without usage of your own takes its grid-based multipliers, with a band from their spread, or the pooled multiplier when a prior covers it.
+A whole service (`AmazonEC2`) is split by the company's own component mix. An EC2 line can give an instance type and hours instead: x = hours × size factor × the list price per normalized hour of its feature in that Region (or the all-Region price times the Region's price index), as in the fit. A Bedrock line takes its Region's coefficient; in a Region without one, the company's Regions' spend-weighted average, with a 5 to 95% band spanning them. A service without a coefficient takes `LONG_TAIL`, or the pooled value when a prior is used. An AWS Pricing Calculator CSV export can serve as the project: Region and service names are mapped to codes, EC2 rows that name an instance type become instance lines, and rows priced under a commitment are flagged, since the model expects on-demand list prices. A Region without usage of your own takes its grid-based multipliers, with a band from their spread, or the pooled multiplier when a prior covers it.
 
 ## Data preparation rules
 
@@ -230,7 +230,7 @@ flowchart LR
 | `check` | Reconciles the pull with Cost Explorer, lists Marketplace billing, inspects accounts (`--offline`: their EC2 by Region, month and scope, and the instance types they ran) |
 | `amortization` | EC2 instance coefficients period by period, Scope 2 apart from Scope 1+3, to test hardware write-off |
 | `regions` | Region multipliers against grid intensity and price level, and each Region held out and predicted from its grid |
-| `predict` | kgCO2e per month for a project file of Region, service or component, and list-price spend; or, for EC2, instance type and hours |
+| `predict` | kgCO2e per month for a project file of Region, service or component, and list-price spend; or, for EC2, instance type and hours; or an AWS Pricing Calculator CSV export |
 | `export` | The shareable file: coefficients and standard errors, no spend |
 | `validate` | Checks a contribution against the protocol and the schema |
 | `combine` | Pools contributions into `prior.json` and a readable report |

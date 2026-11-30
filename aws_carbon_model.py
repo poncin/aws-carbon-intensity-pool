@@ -3190,6 +3190,144 @@ def _bucket_attribution(ds: Dataset, fits: dict, cfg: Settings, buckets=("EC2", 
 # Predict command
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# AWS Pricing Calculator exports as projects
+# ---------------------------------------------------------------------------
+
+# Pricing Calculator service names -> the product codes (and components) the model knows, first match wins
+CALCULATOR_SERVICES = [
+    (r"elastic block store|\bebs\b", "AmazonEC2:ebs"), (r"data transfer", "AmazonEC2:transfer"),
+    (r"elastic kubernetes|\beks\b", "AmazonEKS"), (r"fargate|elastic container service|\becs\b", "AmazonECS"),
+    (r"elastic container registry|\becr\b", "AmazonECR"), (r"\bec2\b|elastic compute cloud", "AmazonEC2"),
+    (r"simple storage service|\bs3\b", "AmazonS3"), (r"cloudfront", "AmazonCloudFront"),
+    (r"\brds\b|aurora|relational database", "AmazonRDS"), (r"dynamodb", "AmazonDynamoDB"), (r"lambda", "AWSLambda"),
+    (r"elastic load balancing|load balancer", "AWSELB"), (r"virtual private cloud|\bvpc\b|transit gateway", "AmazonVPC"),
+    (r"elasticache", "AmazonElastiCache"), (r"opensearch|elasticsearch", "AmazonES"), (r"redshift", "AmazonRedshift"),
+    (r"cloudwatch", "AmazonCloudWatch"), (r"\bwaf\b", "awswaf"), (r"bedrock agentcore", "AmazonBedrockAgentCore"),
+    (r"bedrock", "AmazonBedrock"), (r"sagemaker", "AmazonSageMaker"), (r"elastic file system|\befs\b", "AmazonEFS"),
+    (r"\bfsx\b", "AmazonFSx"), (r"firehose", "AmazonKinesisFirehose"), (r"kinesis", "AmazonKinesis"),
+    (r"managed streaming|\bmsk\b", "AmazonMSK"), (r"documentdb", "AmazonDocDB"), (r"route 53", "AmazonRoute53"),
+    (r"\bglue\b", "AWSGlue"), (r"athena", "AmazonAthena"), (r"simple notification|\bsns\b", "AmazonSNS"),
+    (r"simple queue|\bsqs\b", "AWSQueueService"), (r"api gateway", "AmazonApiGateway"),
+    (r"secrets manager", "AWSSecretsManager"), (r"key management|\bkms\b", "awskms"), (r"guardduty", "AmazonGuardDuty"),
+    (r"^aws config\b", "AWSConfig"), (r"cloudtrail", "AWSCloudTrail"), (r"amazon connect", "AmazonConnect"),
+    (r"quicksight", "AmazonQuickSight"), (r"\bbackup\b", "AWSBackup"), (r"step functions", "AmazonStates"),
+    (r"eventbridge", "AWSEvents"), (r"cognito", "AmazonCognito"), (r"network firewall", "AWSNetworkFirewall"),
+    (r"security hub", "AWSSecurityHub"), (r"inspector", "AmazonInspectorV2"), (r"systems manager", "AWSSystemsManager"),
+    (r"direct connect", "AWSDirectConnect"), (r"shield", "AWSShield"), (r"workspaces", "AmazonWorkSpaces"),
+    (r"appstream", "AmazonAppStream"), (r"\bemr\b|elastic mapreduce", "ElasticMapReduce"),
+]
+INSTANCE_TYPE_RE = re.compile(r"\b((?:u7[a-z]*-\d+tb|u-\d+tb\d|[a-z]+\d[a-z0-9-]*)\."
+                              r"(?:\d*xlarge|large|medium|small|micro|nano|metal(?:-\d+xl)?))\b")
+COMMITMENT_RE = re.compile(r"savings plans?|reserved|\bri\b|\bspot\b|upfront", re.I)
+
+
+def _plain(text: str) -> str:
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", t).strip().lower()
+
+
+def region_codes() -> dict:
+    """Region display names, as the Pricing Calculator and the Price List show them, -> Region codes."""
+    out = {"global": "global", "": "global", "-": "global", "aws govcloud (us-east)": "us-gov-east-1",
+           "aws govcloud (us-west)": "us-gov-west-1"}
+    if GRID_FILE.exists():
+        for code, name in pd.read_csv(GRID_FILE)[["region", "location"]].itertuples(index=False):
+            n = _plain(name)
+            out[n] = code
+            out[n.replace("europe (", "eu (")] = code
+            out[_plain(code)] = code
+    return out
+
+
+def known_service(model: dict, service: str) -> str:
+    """The feature a component is fitted as ("AmazonEC2:nat" may be part of "AmazonEC2:other"), or its whole
+    service, split by your own mix, when the model has no such component."""
+    feats = set(model.get("features", []))
+    if service in feats or ":" not in service:
+        return service
+    mapped = model.get("component_feature", {}).get(service)
+    if mapped in feats:
+        return mapped
+    return service.split(":")[0]
+
+
+def calculator_project(path: Path, model: dict) -> pd.DataFrame:
+    """An AWS Pricing Calculator CSV export as a project: one line per estimate row, its Region and service mapped to
+    the model's codes, at its monthly cost. EC2 rows that name an instance type become instance lines (type and
+    hours), whatever pricing option the estimate used; what the row costs beyond the instances goes to EBS."""
+    import csv
+    rows = list(csv.reader(Path(path).read_text(encoding="utf-8-sig").splitlines()))
+    head = next((i for i, r in enumerate(rows) if {"region", "service"} <= {_plain(c) for c in r}
+                 and any(_plain(c).startswith("monthly") for c in r)), None)
+    if head is None:
+        raise SystemExit(f"{path}: no Region, Service and Monthly columns: not a Pricing Calculator export")
+    cols = [_plain(c) for c in rows[head]]
+    col = lambda *names: next((i for i, c in enumerate(cols) if any(c.startswith(n) for n in names)), None)
+    i_reg, i_svc, i_mon = col("region"), col("service"), col("monthly")
+    i_cfg, i_desc, i_up = col("configuration summary", "configuration"), col("description"), col("upfront")
+    names = region_codes()
+    lines, unknown, commitment = [], set(), []
+    for r in rows[head + 1:]:
+        if not r or not any(c.strip() for c in r) or _plain(r[0]).startswith("acknowledgement"):
+            break
+        get = lambda i: r[i] if i is not None and i < len(r) else ""
+        try:
+            monthly = float(str(get(i_mon)).replace(",", "") or 0)
+        except ValueError:
+            continue
+        region_name, svc_name, summary = get(i_reg), get(i_svc), get(i_cfg)
+        region = names.get(_plain(region_name))
+        if region is None:
+            raise SystemExit(f"{path}: Region '{region_name}' not recognized")
+        service = next((code for rx, code in CALCULATOR_SERVICES if re.search(rx, _plain(svc_name))), svc_name.strip())
+        if service == "AmazonVPC" and re.search(r"nat gateway", summary, re.I):
+            service = "AmazonEC2:nat"
+        service = known_service(model, service)
+        upfront = float(str(get(i_up)).replace(",", "") or 0) if i_up is not None else 0.0
+        committed = bool(COMMITMENT_RE.search(summary)) or upfront > 0
+        note = (get(i_desc) or svc_name).strip()
+        mt = INSTANCE_TYPE_RE.search(summary) if service == "AmazonEC2" else None
+        if mt and model.get("ec2_hour_price"):
+            qty = re.search(r"(?:quantity|number of instances|instances)\D{0,3}(\d+(?:\.\d+)?)", summary, re.I)
+            util = re.search(r"(\d+(?:\.\d+)?)\s*%\s*utili[sz]ed", summary, re.I)
+            per_month = re.search(r"(\d+(?:\.\d+)?)\s*(?:hours|hrs)\s*(?:per|/)\s*month", summary, re.I)
+            n = float(qty.group(1)) if qty else 1.0
+            hours = n * (float(per_month.group(1)) if per_month else 730.0 * (float(util.group(1)) / 100 if util else 1.0))
+            lines.append({"region": region, "service": "", "instance": mt.group(1), "monthly_hours": hours,
+                          "monthly_spend_usd": np.nan, "item": note})
+            if not committed:  # the rest of an on-demand EC2 row: volumes, mostly
+                _, inst_usd = instance_line(model, region, mt.group(1), hours)
+                if monthly - inst_usd > 0.01 * monthly:
+                    lines.append({"region": region, "service": known_service(model, "AmazonEC2:ebs"),
+                                  "monthly_spend_usd": monthly - inst_usd,
+                                  "item": f"{note} (beyond the instances)"})
+            continue
+        if committed:
+            commitment.append(note)
+        if service not in model.get("features", []) and not any(f.split("/")[0].split(":")[0] == service.split(":")[0]
+                                                               for f in model.get("features", [])):
+            unknown.add(service)
+        lines.append({"region": region, "service": service, "monthly_spend_usd": monthly, "item": note})
+    if commitment:
+        log.warning("Priced under a Savings Plan, reservation or Spot, not on-demand: %s. Their carbon is underestimated "
+                    "by the discount; choose On-Demand in the estimate", "; ".join(commitment))
+    if unknown:
+        log.warning("Services the model has no coefficient for (long tail): %s", ", ".join(sorted(unknown)))
+    log.info("Pricing Calculator export: %d estimate rows as %d project lines", len(rows) - head - 1, len(lines))
+    return pd.DataFrame(lines)
+
+
+def read_project(path: Path, model: dict) -> pd.DataFrame:
+    """A project CSV (region, service, monthly_spend_usd; or region, instance, monthly_hours), or an AWS Pricing
+    Calculator CSV export."""
+    first = Path(path).read_text(encoding="utf-8-sig").splitlines()[:1]
+    if first and _plain(first[0].split(",")[0]).strip('"') == "region":  # a project file starts with its header
+        return pd.read_csv(path)
+    return calculator_project(path, model)
+
+
 def instance_line(model: dict, region: str, instance: str, hours: float) -> tuple:
     """An EC2 line given as an instance type and hours a month: ([(feature, share)], list-price dollars).
 
@@ -3261,6 +3399,8 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
         else:
             spend = float(line["monthly_spend_usd"])
         row = {"region": region, "service": service, "monthly_spend_usd": spend}
+        if _text(line.get("item")).strip():  # the estimate row it comes from
+            row["item"] = _text(line.get("item")).strip()
         if instance:
             row["instance"], row["monthly_hours"] = instance, hours
         pooled_names = sorted(set().union(*(gp.get("prior_only_services", {}) for gp in model["groups"].values())))
@@ -3954,7 +4094,8 @@ def main(argv=None):
 
     pr = sub.add_parser("predict", help="estimate a project's monthly emissions")
     pr.add_argument("--model", default="model/model.json", type=Path)
-    pr.add_argument("--project", required=True, type=Path, help="CSV with region, service, monthly_spend_usd; or region, instance, monthly_hours for EC2")
+    pr.add_argument("--project", required=True, type=Path, help="CSV with region, service, monthly_spend_usd; or region, instance, monthly_hours for EC2; "
+                         "or an AWS Pricing Calculator CSV export")
     pr.add_argument("--out", type=Path, help="write the estimate to this CSV")
 
     pe = sub.add_parser("export", help="write the shareable contribution file")
@@ -4035,7 +4176,7 @@ def main(argv=None):
 
     elif args.cmd == "predict":
         model = json.loads(args.model.read_text())
-        est = predict_project(model, pd.read_csv(args.project))
+        est = predict_project(model, read_project(args.project, model))
         pd.set_option("display.width", 200)
         print(est.round(2).to_string(index=False))
         total = est.iloc[-1]
