@@ -123,6 +123,7 @@ def test_predict_warns_and_prices_moved_hours_as_their_successor(data, tmp_path,
             "--months", "0"])
     logging.disable(logging.NOTSET)
     model = json.loads((tmp_path / "model" / "model.json").read_text())
+    assert "AmazonEC2:compute-burst-pg" not in model["low_confidence_features"]  # confidently near zero
     line = lambda inst: pd.DataFrame({"region": ["eu-west-1"], "instance": [inst], "monthly_hours": [730.0]})
     with caplog.at_level(logging.WARNING):
         reported = m.predict_project(model, line("t2.xlarge"), 2026)

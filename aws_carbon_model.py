@@ -65,7 +65,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.5"
+SCRIPT_VERSION = "0.3.6"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -2673,6 +2673,27 @@ def bootstrap(ds: Dataset, cfg: Settings, w, priors=None) -> dict:
 # Fit command
 # ---------------------------------------------------------------------------
 
+LOW_CONFIDENCE_FLOOR = 0.10  # an interval reaching under this share of its bucket's average intensity is "near zero"
+
+
+def _low_confidence(ds: Dataset, fits: dict, draws: dict) -> np.ndarray:
+    """Per feature: its 90% interval, both scope groups summed draw by draw, is wider than its estimate, and its
+    upper end reaches a tenth of its bucket's spend-weighted average intensity. A coefficient confidently near
+    zero (t2 after its move, S3 requests) is not low-confidence, however wide its interval relative to itself."""
+    nf = len(ds.features)
+    if not draws or any(g not in draws for g in fits):
+        return np.zeros(nf, bool)
+    point = sum(fits[g][1] for g in fits)
+    tot = sum(np.asarray(draws[g]["beta"], float) for g in fits)
+    lo, hi = np.nanpercentile(tot, [5, 95], axis=0)
+    spend = ds.feature_stats.set_index("feature").reindex(ds.features)["spend_usd"].to_numpy(float)
+    buckets = np.array(ds.feature_bucket)
+    avg = {b: float(np.sum(point[buckets == b] * spend[buckets == b]) / max(np.sum(spend[buckets == b]), 1e-12))
+           for b in set(buckets)}
+    floor = np.array([LOW_CONFIDENCE_FLOOR * avg[b] for b in buckets])
+    return np.isfinite(hi) & ((hi - lo) > np.maximum(point, 1e-12)) & (hi >= floor)
+
+
 def _group_json(alpha, beta, draws):
     return {
         "alpha": [_num(a) for a in alpha],
@@ -2720,6 +2741,7 @@ def run_fit(ds: Dataset, cfg: Settings, out_dir: Path, prior_doc: dict | None = 
     coef_rows, region_rows = [], []
     fstats = ds.feature_stats.set_index("feature")
     region_spend = pd.Series(ds.row_spend).groupby(ds.ridx).sum()
+    low = _low_confidence(ds, fits, draws)
     for g, (alpha, beta, _) in fits.items():
         bd = draws.get(g, {}).get("beta")
         ad = draws.get(g, {}).get("alpha")
@@ -2728,7 +2750,7 @@ def run_fit(ds: Dataset, cfg: Settings, out_dir: Path, prior_doc: dict | None = 
             coef_rows.append({
                 "scope_group": g, "feature": f, "bucket": ds.feature_bucket[j],
                 "beta_kg_per_usd": beta[j], "ci5": lo, "ci95": hi,
-                "low_confidence": bool(np.isfinite(hi) and (hi - lo) > max(beta[j], 1e-12)),
+                "low_confidence": bool(low[j]),
                 "in_prior": bool(g in priors and priors[g]["mB"][j]),
                 "spend_usd": fstats.loc[f, "spend_usd"], "share_of_bucket": fstats.loc[f, "share_of_bucket"],
                 "n_accounts": int(fstats.loc[f, "n_accounts"]),
