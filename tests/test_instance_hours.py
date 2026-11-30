@@ -145,6 +145,7 @@ def test_diagnose_scores_families_on_held_out_accounts():
             if line.startswith(("   components, Other's own multipliers", "   same, Xen apart, by family age"))}
     ec2_out = lambda label: float(rows[label][54:63].strip().rstrip("%"))  # held-out EC2 column
     assert ec2_out("same, Xen apart, by family age") < 0.2 * ec2_out("components, Other's own multipliers")
+    assert "--no-ec2-migration" not in report.split("best option: ")[1].splitlines()[0]  # a tie goes to the default
     assert "3b. EC2 by instance family or launch period" in report  # m7a apart, as a family or a launch period
     assert any(f"compute           AmazonEC2:{x}" in report for x in ("m7a", "compute-from2023", "compute-age2-5"))
 

@@ -65,7 +65,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.4"
+SCRIPT_VERSION = "0.3.5"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -239,8 +239,9 @@ XEN_FAMILIES = frozenset({"t1", "t2", "m1", "m2", "m3", "m4", "c1", "c3", "c4", 
 MIGRATION_YEARS = {"m1": 2022, "m2": 2022, "m3": 2022, "c1": 2023, "c3": 2023, "i2": 2023, "r3": 2023, "t1": 2023,
                    "c4": 2024, "m4": 2024, "r4": 2024, "t2": 2024}
 # Moves seen in the data but never announced, added by default (--moved): x1 and x1e, in no wave, fade to zero in
-# both scopes through 2025 on the real estate, as t2 does after its wave. The waves are approximate dates anyway:
-# AWS's figures follow when each host moved (m3 and i2 still carry carbon in 2024, r4 into 2026).
+# both scopes by 2026 on the real estate, as t2 does after its wave. The waves are approximate dates anyway: t2
+# falls during 2024 and reaches zero in 2025H2; m4 keeps its carbon through 2024, then reports none in Scope 1+3 and a
+# quarter in Scope 2; r3 and r4 show no fall at all.
 OBSERVED_MOVES = "x1=2025,x1e=2025"
 # The current family of the same class a previous-generation one compares with, and is priced as by predict
 # --physical where AWS's figures carry it at under half its successor's carbon for the same hours
@@ -2953,10 +2954,12 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=None
     has_family = "family" in spend and (_cat(spend["family"], _text) != "").any()
     defaults = {k: getattr(Settings(), k) for k in DIAGNOSE_KEYS}
 
-    def better(new, old):  # best on held-out Other accounts; within half a point, best on held-out EC2
-        if old is None:
+    def better(new, old):  # best on held-out Other accounts; within half a point, best on held-out EC2;
+        if old is None:      # tied on both, the default settings
             return True
         if abs(new["score"] - old["score"]) <= 0.005:
+            if abs(new["ec2_out"] - old["ec2_out"]) <= 0.001 and new["default"] != old["default"]:
+                return new["default"]
             return new["ec2_out"] < old["ec2_out"]
         return new["score"] > old["score"]
 
@@ -2994,7 +2997,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=None
             ec2_out = cv.get("ec2_wape_holdout", float("nan"))
             run = {"score": cv["improvement"] if np.isfinite(cv["improvement"]) else -1e9,
                    "ec2_out": ec2_out if np.isfinite(ec2_out) else 1e9, "label": label, "power": power,
-                   "ds": ds, "fits": fits, "cfg": c}
+                   "default": all(spec[k] == defaults[k] for k in DIAGNOSE_KEYS), "ds": ds, "fits": fits, "cfg": c}
             if better(run, best):
                 best = run
             if spec["components"] and better(run, best_comp):
@@ -3049,14 +3052,17 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=None
         say(f"\n3b. EC2 by instance family or launch period ({v['label']}, weights {v['power']:.1f}): EC2 in-sample WAPE "
             + ", ".join(f"{g} {pct(x).strip()}" for g, x in v["wape"].items())
             + f", on held-out accounts {pct(v['ec2_out']).strip()}. kg per list-price $ at alpha = 1, and per normalized hour")
-        say(f"   {'component':<18}{'feature':<28}{'share':>7}{'accts':>7}{'$/hour':>9}{'scope2':>9}{'s1+3':>9}{'total':>9}{'g/hour':>9}")
+        wc = max([18] + [len(r["group"] or "-") + 2 for _, r in v["rows"]])
+        wf = max([28] + [len(f) + 2 for f, _ in v["rows"]])
+        say(f"   {'component':<{wc}}{'feature':<{wf}}{'share':>7}{'accts':>7}{'$/hour':>9}{'scope2':>9}{'s1+3':>9}"
+            f"{'total':>9}{'g/hour':>9}")
         group_share = {}
         for f, r in v["rows"]:
             group_share[r["group"]] = group_share.get(r["group"], 0.0) + r["share"]
         for f, r in sorted(v["rows"], key=lambda kv: (-group_share[kv[1]["group"]], kv[1]["group"], -kv[1]["share"])):
             per_h = f"{r['usd_per_hour']:9.4f}" if r["usd_per_hour"] else f"{'':9}"
             g_h = f"{1000 * r['total'] * r['usd_per_hour']:9.2f}" if r["usd_per_hour"] else f"{'':9}"
-            say(f"   {r['group'] or '-':<18}{f:<28}{pct(r['share']):>7}{r['accounts']:7d}{per_h}{r['scope2']:9.4f}"
+            say(f"   {r['group'] or '-':<{wc}}{f:<{wf}}{pct(r['share']):>7}{r['accounts']:7d}{per_h}{r['scope2']:9.4f}"
                 f"{r['s13']:9.4f}{r['total']:9.4f}{g_h}")
 
     # 4. Which spend explains each bucket's carbon, account by account
@@ -3198,7 +3204,22 @@ def amortization(data_dir: Path, cfg: Settings) -> str:
         if "#" in f and b not in bases:
             bases.append(b)
     usd = dict(zip(ds.features, ds.feature_stats["spend_usd"]))
-    bases.sort(key=lambda b: -sum(usd.get(f"{b}#{p}", 0.0) for p in periods))
+    spent = {b: sum(usd.get(f"{b}#{p}", 0.0) for p in periods) for b in bases}
+
+    def place(b):  # a component's Nitro rows, then its Xen-era ones, then those moved to Nitro; catch-alls last
+        part = (ds.feature_group or {}).get(b, b.split(":", 1)[1])
+        for _, label in (*LAUNCH_PERIODS, *AGE_BRACKETS):
+            if part.endswith(f"-{label}"):
+                part = part[: -len(label) - 1]
+        era = 1 if part == "xen" or part.endswith("-xen") else 2 if part == "pg" or part.endswith("-pg") else 0
+        if part in ("xen", "pg", OTHER_INSTANCES):
+            return "~", era
+        return (part.rsplit("-", 1)[0] if era else part), era
+
+    group_usd = {}
+    for b in bases:
+        group_usd[place(b)[0]] = group_usd.get(place(b)[0], 0.0) + spent[b]
+    bases.sort(key=lambda b: (place(b)[0] == "~", -group_usd[place(b)[0]], place(b)[1], -spent[b]))
     lines = [f"Amortization test: EC2 instance coefficients per period, kg per list-price $ at alpha = 1, "
              f"{ds.months[0]} to {ds.months[-1]}, {ds.info['accounts']} accounts"
              + (f"; brackets: last period / first, 5 to 95% over {c.bootstrap} bootstrap draws" if draws else ""),
@@ -3221,16 +3242,17 @@ def amortization(data_dir: Path, cfg: Settings) -> str:
             beta = fits[g][1]
             vals = "".join(f"{beta[j]:9.4f}" if j is not None else f"{'':9}" for j in cols)
             first, last = present[0], present[-1]
-            ratio = beta[last] / beta[first] if beta[first] > 0 else float("nan")
+            ratio = beta[last] / beta[first] if beta[first] > 1e-4 else float("nan")  # not from a zero
             band = ""
             if draws:
                 bd = draws[g]["beta"]
-                r = np.where(bd[:, first] > 0, bd[:, last] / np.maximum(bd[:, first], 1e-300), np.nan)
+                r = np.where(bd[:, first] > 1e-4, bd[:, last] / np.maximum(bd[:, first], 1e-300), np.nan)
                 if np.isfinite(r).sum() >= 5:
                     lo, hi = np.nanpercentile(r, [5, 95])
                     band = f" [{lo:.2f}-{hi:.2f}]"
             label = "2" if g == "scope2_lbm" else "1+3"
-            say(f"   {b if g == groups[0] else '':<{width}}{label:<7}{vals}{ratio:9.2f}{band:>13}")
+            shown = f"{ratio:9.2f}" if np.isfinite(ratio) else f"{'-':>9}"
+            say(f"   {b if g == groups[0] else '':<{width}}{label:<7}{vals}{shown}{band:>13}")
     say(f"Blank: periods with fewer than {c.min_accounts} accounts or under {c.coverage:.1%} of the period's EC2 spend "
         "for that feature, fitted with its other thin periods and not shown.")
     return "\n".join(lines)
