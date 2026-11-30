@@ -1,0 +1,35 @@
+region,location,grid,g_co2_per_kwh,year,source
+us-east-1,US East (N. Virginia),Virginia,286,2024,EIA State Electricity Profiles: 631 lbs CO2/MWh
+us-east-2,US East (Ohio),Ohio,456,2024,"EIA State Electricity Profiles: 1,005 lbs CO2/MWh"
+us-west-1,US West (N. California),California,185,2024,EIA State Electricity Profiles: 407 lbs CO2/MWh
+us-west-2,US West (Oregon),Oregon,160,2024,EIA State Electricity Profiles: 352 lbs CO2/MWh
+ca-central-1,Canada (Central),Quebec,1.7,2024,"ECCC, electricity consumption intensity, federal offset system reference values"
+ca-west-1,Canada West (Calgary),Alberta,540,2024,"ECCC, electricity consumption intensity, federal offset system reference values"
+mx-central-1,Mexico (Central),Mexico,483,2024,Ember via Our World in Data
+sa-east-1,South America (Sao Paulo),Brazil,106,2024,Ember via Our World in Data
+eu-west-1,Europe (Ireland),Ireland,271,2024,Ember via Our World in Data
+eu-west-2,Europe (London),United Kingdom,216,2024,Ember via Our World in Data
+eu-west-3,Europe (Paris),France,40,2024,Ember via Our World in Data
+eu-central-1,Europe (Frankfurt),Germany,336,2024,Ember via Our World in Data
+eu-central-2,Europe (Zurich),Switzerland,35,2024,Ember via Our World in Data
+eu-north-1,Europe (Stockholm),Sweden,35,2024,Ember via Our World in Data
+eu-south-1,Europe (Milan),Italy,281,2024,Ember via Our World in Data
+eu-south-2,Europe (Spain),Spain,146,2024,Ember via Our World in Data
+il-central-1,Israel (Tel Aviv),Israel,541,2024,Ember via Our World in Data
+me-south-1,Middle East (Bahrain),Bahrain,902,2024,Ember via Our World in Data
+me-central-1,Middle East (UAE),United Arab Emirates,468,2024,Ember via Our World in Data
+af-south-1,Africa (Cape Town),South Africa,717,2024,Ember via Our World in Data
+ap-east-1,Asia Pacific (Hong Kong),Hong Kong,675,2024,Ember via Our World in Data
+ap-east-2,Asia Pacific (Taipei),Taiwan,635,2024,Ember via Our World in Data
+ap-south-1,Asia Pacific (Mumbai),India,705,2024,Ember via Our World in Data
+ap-south-2,Asia Pacific (Hyderabad),India,705,2024,Ember via Our World in Data
+ap-southeast-1,Asia Pacific (Singapore),Singapore,499,2024,Ember via Our World in Data
+ap-southeast-2,Asia Pacific (Sydney),New South Wales,640,2025,Australian National Greenhouse Accounts Factors 2025: 0.64 kg CO2-e/kWh
+ap-southeast-3,Asia Pacific (Jakarta),Indonesia,680,2024,Ember via Our World in Data
+ap-southeast-4,Asia Pacific (Melbourne),Australia (national; Victoria not sourced),554,2024,Ember via Our World in Data
+ap-southeast-5,Asia Pacific (Malaysia),Malaysia,600,2024,Ember via Our World in Data
+ap-southeast-6,Asia Pacific (New Zealand),New Zealand,112,2024,Ember via Our World in Data
+ap-southeast-7,Asia Pacific (Thailand),Thailand,555,2024,Ember via Our World in Data
+ap-northeast-1,Asia Pacific (Tokyo),Japan,483,2024,Ember via Our World in Data
+ap-northeast-2,Asia Pacific (Seoul),South Korea,416,2024,Ember via Our World in Data
+ap-northeast-3,Asia Pacific (Osaka),Japan,483,2024,Ember via Our World in Data

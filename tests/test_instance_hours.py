@@ -142,10 +142,11 @@ def test_diagnose_scores_families_on_held_out_accounts():
     logging.disable(logging.NOTSET)
     assert "EC2 instances in normalized hours: 100% of their spend" in report
     rows = {line[3:39].strip(): line for line in report.splitlines()
-            if line.startswith(("   components, Other's own multipliers", "   same, families pulled to component"))}
+            if line.startswith(("   components, Other's own multipliers", "   same, Xen apart, families pulled"))}
     ec2_out = lambda label: float(rows[label][54:63].strip().rstrip("%"))  # held-out EC2 column
-    assert ec2_out("same, families pulled to component") < 0.2 * ec2_out("components, Other's own multipliers")
-    assert "3b. EC2 by instance family" in report and "compute           AmazonEC2:m7a" in report
+    assert ec2_out("same, Xen apart, families pulled") < 0.2 * ec2_out("components, Other's own multipliers")
+    assert "3b. EC2 by instance family or launch period" in report  # m7a apart, as a family or a launch period
+    assert "compute           AmazonEC2:m7a" in report or "compute           AmazonEC2:compute-from2023" in report
 
 
 def test_a_coefficient_per_family_when_carbon_per_hour_differs_between_families():
@@ -288,3 +289,73 @@ def test_a_contribution_with_xen_era_features_validates(tmp_path):
     assert m.validate_contribution(out) == []
     services = json.loads(out.read_text())["scope_groups"]["scope2_lbm"]["services"]
     assert "AmazonEC2:highmem-xen" in services and "AmazonEC2:highmem" in services
+
+
+def test_launch_periods_split_components_and_bahrain_is_left_out(tmp_path):
+    assert [m.launch_period(f) for f in ("m4", "x1e", "m5", "r6i", "m7i", "m9q", "u-6tb1", "u7i-12tb", "inf2", "zz")] \
+        == ["to2016", "2017-19", "2017-19", "2020-22", "from2023", "", "2017-19", "from2023", "from2023", ""]
+    logging.disable(logging.WARNING)
+    carbon, spend = make_data(kg_per_hour={"m5": 0.0020, "m7a": 0.0010})
+    bh = spend[spend["region"] == "eu-west-1"].assign(region="me-south-1")
+    cb = carbon[carbon["region"] == "eu-west-1"].assign(region="me-south-1")
+    cb[["total_lbm_kg", "scope2_lbm_kg", "scope3_lbm_kg"]] *= 19  # a Region out of service
+    carbon2, spend2 = pd.concat([carbon, cb]), pd.concat([spend, bh])
+    ds, fits, cal = fit(carbon2, spend2, ec2_split="launch")
+    logging.disable(logging.NOTSET)
+    assert "me-south-1" not in ds.regions and not any(r.startswith("me-south-1") for r in ds.regions)
+    assert {"AmazonEC2:compute-2017-19", "AmazonEC2:compute-from2023"} <= set(ds.features)
+    assert ds.feature_group["AmazonEC2:compute-from2023"] == "compute" and cal["EC2"] < 0.03
+    carbon2.to_csv(tmp_path / "carbon.csv", index=False)
+    spend2.to_csv(tmp_path / "spend.csv", index=False)
+    logging.disable(logging.WARNING)
+    m.main(["fit", "--data", str(tmp_path), "--out", str(tmp_path / "model"), "--bootstrap", "0", "--folds", "3",
+            "--months", "0", "--ec2-split", "launch"])
+    logging.disable(logging.NOTSET)
+    model = json.loads((tmp_path / "model" / "model.json").read_text())
+    est = m.predict_project(model, pd.DataFrame({"region": ["eu-west-1"], "instance": ["m7a.xlarge"], "monthly_hours": [730.0]}))
+    assert est["service"].iloc[0] == "AmazonEC2:compute-from2023"
+    assert est["total_kg"].iloc[0] == pytest.approx(730 * 8 * 0.0010 * 1.3, rel=0.05)
+    with pytest.raises(SystemExit, match="nonfunctional"):
+        m.predict_project(model, pd.DataFrame({"region": ["me-south-1"], "service": ["AmazonRDS"], "monthly_spend_usd": [1.0]}))
+
+
+def test_amortization_shows_scope_1_3_falling_on_old_hardware_only(tmp_path):
+    # x1 (Xen-era): its racks pass 6 years after the first year, so scope 1+3 per $ drops to 0; scope 2 stays
+    rng = np.random.default_rng(4)
+    months = [str(p) for p in pd.period_range("2024-01", periods=24, freq="M")]
+    spend, carbon = [], []
+    for a in range(150):
+        acct, old = f"{a:012d}", rng.random() < 0.5
+        fam = "x1" if old else "x2idn"
+        for k, mth in enumerate(months):
+            x, r = 20000 * rng.lognormal(0, 0.4), 5000 * rng.lognormal(0, 0.4)
+            s2 = 0.012 * x if old else 0.036 * x
+            s13 = (0.008 * x if k < 12 else 0.0) if old else 0.024 * x
+            spend += [(mth, acct, "eu-west-1", "AmazonEC2", "highmem", fam, x),
+                      (mth, acct, "eu-west-1", "AmazonEC2", "compute-r", "r6i", r),
+                      (mth, acct, "eu-west-1", "AmazonS3", "storage", "", r),
+                      (mth, acct, "eu-west-1", "AmazonRDS", "", "", r)]
+            noise = rng.lognormal(0, 0.02)
+            carbon += [(mth, acct, "eu-west-1", "EC2", (s2 + 0.04 * r) * noise, (s13 + 0.025 * r) * noise),
+                       (mth, acct, "eu-west-1", "S3", 0.02 * r, 0.01 * r),
+                       (mth, acct, "eu-west-1", "Other", 0.03 * r, 0.02 * r)]
+    spend = pd.DataFrame(spend, columns=["month", "account_id", "region", "service", "component", "family", "spend_usd"])
+    spend["bucket"], spend["price_basis"] = spend["service"].map(m.bucket_of), "list"
+    carbon = pd.DataFrame(carbon, columns=["month", "account_id", "region", "bucket", "scope2_lbm_kg", "scope3_lbm_kg"])
+    carbon["scope1_kg"], carbon["model_version"] = 0.0, "v3.0.1"
+    carbon["total_lbm_kg"] = carbon["scope2_lbm_kg"] + carbon["scope3_lbm_kg"]
+    carbon.to_csv(tmp_path / "carbon.csv", index=False)
+    spend.to_csv(tmp_path / "spend.csv", index=False)
+    logging.disable(logging.WARNING)
+    report = m.amortization(tmp_path, m.Settings(months=None, bootstrap=10, period_months=6))
+    logging.disable(logging.NOTSET)
+    table = {}
+    current = None
+    for line in report.splitlines()[3:]:
+        name = line[3:37].strip()
+        current = name or current
+        table[(current, line[37:44].strip())] = float(line[44 + 9 * 4:44 + 9 * 4 + 9])  # last/first ratio
+    assert table[("AmazonEC2:highmem-xen", "1+3")] < 0.1 and table[("AmazonEC2:highmem-xen", "2")] == pytest.approx(1, abs=0.1)
+    assert table[("AmazonEC2:highmem", "1+3")] == pytest.approx(1, abs=0.1)
+    assert table[("AmazonEC2:highmem", "2")] == pytest.approx(1, abs=0.1)
+    assert "2024H1" in report and "2025H2" in report and "[" in report

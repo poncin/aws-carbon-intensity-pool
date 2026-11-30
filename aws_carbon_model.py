@@ -151,6 +151,49 @@ HOST_USAGE_RE = re.compile(r"^(?:[A-Z0-9]+-)?HostUsage:(?P<family>[a-z0-9-]+)$")
 # Instance families on Xen-era hardware: those not on AWS's list of instances built on the Nitro System
 # (docs.aws.amazon.com/ec2/latest/instancetypes/ec2-nitro-instances.html). A closed list: no new family is Xen-based.
 # i3.metal is on Nitro, but its family is counted here with the virtualized sizes.
+# First availability of instance families, from AWS launch announcements (to the year). Families not listed take
+# the year of their generation number for m, c, r and t; others have no launch period and stay in their component.
+LAUNCH_YEARS = {
+    "m1": 2006, "m2": 2009, "m3": 2012, "m4": 2015, "m5": 2017, "m5a": 2018, "m5d": 2018, "m5ad": 2018, "m5n": 2019,
+    "m5dn": 2019, "m5zn": 2020, "m6g": 2020, "m6gd": 2020, "m6i": 2021, "m6id": 2021, "m6a": 2021, "m6in": 2022,
+    "m6idn": 2022, "m7g": 2023, "m7gd": 2023, "m7i": 2023, "m7i-flex": 2023, "m7a": 2023, "m8g": 2024,
+    "c1": 2008, "c3": 2013, "c4": 2015, "c5": 2017, "c5d": 2018, "c5n": 2018, "c5a": 2020, "c5ad": 2020, "c6g": 2020,
+    "c6gd": 2020, "c6gn": 2021, "c6i": 2021, "c6id": 2022, "c6a": 2022, "c6in": 2022, "c7g": 2022, "c7gd": 2023,
+    "c7gn": 2023, "c7i": 2023, "c7i-flex": 2024, "c7a": 2023, "c8g": 2024,
+    "r3": 2014, "r4": 2016, "r5": 2018, "r5a": 2018, "r5d": 2018, "r5ad": 2018, "r5n": 2019, "r5dn": 2019, "r5b": 2020,
+    "r6g": 2020, "r6gd": 2020, "r6i": 2021, "r6id": 2021, "r6a": 2022, "r6in": 2022, "r6idn": 2022, "r7g": 2023,
+    "r7gd": 2023, "r7i": 2023, "r7iz": 2023, "r7a": 2023, "r8g": 2024,
+    "t1": 2010, "t2": 2014, "t3": 2018, "t3a": 2019, "t4g": 2020,
+    "x1": 2016, "x1e": 2017, "x2gd": 2021, "x2idn": 2021, "x2iedn": 2021, "x2iezn": 2021, "x8g": 2024, "z1d": 2018,
+    "i2": 2013, "i3": 2017, "i3en": 2019, "i4i": 2022, "i4g": 2022, "im4gn": 2021, "is4gen": 2021, "i7ie": 2024,
+    "d2": 2015, "d3": 2020, "d3en": 2020, "h1": 2017,
+    "p2": 2016, "p3": 2017, "p3dn": 2018, "p4d": 2020, "p4de": 2022, "p5": 2023, "p5e": 2024, "p5en": 2024,
+    "g2": 2013, "g3": 2017, "g3s": 2018, "g4dn": 2019, "g4ad": 2020, "g5": 2021, "g5g": 2021, "g6": 2024, "g6e": 2024,
+    "inf1": 2019, "inf2": 2023, "trn1": 2022, "trn1n": 2023, "trn2": 2024, "dl1": 2021, "f1": 2016, "vt1": 2021,
+    "mac1": 2020, "mac2": 2022, "a1": 2018, "hpc6a": 2022, "hpc6id": 2022, "hpc7g": 2023, "hpc7a": 2023,
+}
+GENERATION_YEARS = {1: 2008, 2: 2013, 3: 2013, 4: 2015, 5: 2018, 6: 2021, 7: 2023, 8: 2024}
+LAUNCH_PERIODS = ((2016, "to2016"), (2019, "2017-19"), (2022, "2020-22"), (9999, "from2023"))
+
+
+def launch_year(family) -> int | None:
+    f = str(family)
+    if f in LAUNCH_YEARS:
+        return LAUNCH_YEARS[f]
+    if f.startswith("u7"):
+        return 2023
+    if f.startswith("u-"):
+        return 2018
+    mt = re.match(r"^([mcrt])(\d+)", f)
+    return GENERATION_YEARS.get(int(mt.group(2))) if mt else None
+
+
+def launch_period(family) -> str:
+    """'to2016', '2017-19', '2020-22' or 'from2023'; '' when the launch year is unknown."""
+    y = launch_year(family)
+    return "" if y is None else next(label for last, label in LAUNCH_PERIODS if y <= last)
+
+
 XEN_FAMILIES = frozenset({"t1", "t2", "m1", "m2", "m3", "m4", "c1", "c3", "c4", "cc1", "cc2", "cg1", "cr1", "r3", "r4",
                           "x1", "x1e", "i2", "i3", "d2", "h1", "hs1", "g2", "g3", "g3s", "p2", "p3", "f1"})
 # Components that may be reported under "Other" rather than their service's bucket: each also gets a
@@ -641,6 +684,63 @@ def public_prices(session, wanted: dict, candidates: dict | None = None, cache_p
         log.warning("%d usage types could not be looked up (%d failed requests); rerun pull to retry them",
                     unknown, stats["failed"])
     return out
+
+
+GRID_FILE = Path(__file__).resolve().parent / "grid" / "grid_intensity.csv"
+REFERENCE_INSTANCES = ("m5.large", "m6i.large", "m7i.large")
+
+
+def reference_prices(session, cache_path: Path | None = None) -> pd.DataFrame:
+    """Each Region's list-price level: the on-demand Linux price of a few general-purpose instances, relative to
+    US East (N. Virginia), median over the instances the Region offers. A dollar buys fewer kWh where prices
+    are higher, so a Region's carbon per dollar is its grid intensity divided by this index."""
+    if cache_path and cache_path.exists():
+        return pd.read_csv(cache_path)
+    pr = session.client("pricing", region_name="us-east-1", config=_boto_config())
+    rows = []
+    for itype in REFERENCE_INSTANCES:
+        token = None
+        while True:
+            filters = [{"Type": "TERM_MATCH", "Field": f, "Value": v} for f, v in (
+                ("instanceType", itype), ("operatingSystem", "Linux"), ("tenancy", "Shared"), ("preInstalledSw", "NA"),
+                ("capacitystatus", "Used"), ("licenseModel", "No License required"))]
+            kw = {"ServiceCode": "AmazonEC2", "FormatVersion": "aws_v1", "MaxResults": 100, "Filters": filters}
+            if token:
+                kw["NextToken"] = token
+            resp = pr.get_products(**kw)
+            for item in resp.get("PriceList", []):
+                doc = json.loads(item) if isinstance(item, str) else item
+                at = doc.get("product", {}).get("attributes", {})
+                if at.get("locationType", "AWS Region") != "AWS Region" or not at.get("regionCode"):
+                    continue
+                usd = _on_demand_price(doc.get("terms", {}))
+                if usd:
+                    rows.append((at["regionCode"], itype, usd))
+            token = resp.get("NextToken")
+            if not token:
+                break
+    df = pd.DataFrame(rows, columns=["region", "instance", "usd_per_hour"]).groupby(["region", "instance"], as_index=False).min()
+    base = df[df["region"] == "us-east-1"].set_index("instance")["usd_per_hour"]
+    df["index"] = df["usd_per_hour"] / df["instance"].map(base)
+    out = df.dropna().groupby("region")["index"].median().round(4).rename("price_index").reset_index()
+    if cache_path:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        out.to_csv(cache_path, index=False)
+    log.info("List-price level of %d Regions, relative to us-east-1", len(out))
+    return out
+
+
+def load_grid(data_dir: Path | None = None) -> dict:
+    """Region -> (grid g CO2/kWh, list-price index; NaN where unknown), from grid/grid_intensity.csv and the
+    pull's region_prices.csv."""
+    if not GRID_FILE.exists():
+        return {}
+    g = pd.read_csv(GRID_FILE)
+    idx = {}
+    f = Path(data_dir) / "region_prices.csv" if data_dir else None
+    if f is not None and f.exists():
+        idx = dict(zip(pd.read_csv(f)["region"].astype(str), pd.read_csv(f)["price_index"].astype(float)))
+    return {str(r): (float(e), float(idx.get(str(r), np.nan))) for r, e in zip(g["region"], g["g_co2_per_kwh"])}
 
 
 CE_METRICS = ["UsageQuantity", "UnblendedCost"]
@@ -1231,8 +1331,11 @@ def ec2_usage_detail(data_dir: Path, accounts) -> str:
             f"{r} {v.t:.1f} (scope 2 {v.s2:.1f})" for r, v in by_r.sort_values("t", ascending=False).iterrows()))
         months = sorted(set(c["month"].str[:7]) | set(u["month"].str[:7]))
         cm = c.assign(month=c["month"].str[:7]).groupby("month")["total_lbm_kg"].sum() / 1000
+        c2 = c.assign(month=c["month"].str[:7]).groupby("month")["scope2_lbm_kg"].sum() / 1000
         um = u.assign(month=u["month"].str[:7]).groupby("month")["normalized"].sum() / 1000
         say(f"     {'by month ' + months[0] + ' on, EC2 tCO2e:':<46}" + " ".join(f"{cm.get(m_, 0):6.1f}" for m_ in months))
+        say(f"     {'  of which scope 2:':<46}" + " ".join(f"{c2.get(m_, 0):6.1f}" for m_ in months))
+        say(f"     {'  of which scope 1+3:':<46}" + " ".join(f"{cm.get(m_, 0) - c2.get(m_, 0):6.1f}" for m_ in months))
         say(f"     {'by month, normalized kilo-hours:':<46}" + " ".join(f"{um.get(m_, 0):6.0f}" for m_ in months))
         top = u.groupby(["region", "usage_type"]).agg(h=("quantity", "sum"), n=("normalized", "sum"),
                                                       billed=("billed_usd", "sum"))
@@ -1357,7 +1460,7 @@ def pull_spend_focus(table, start, end, engine="databricks", extra_where=None, s
 class Settings:
     model_version: str | None = None
     months: int | None = 12
-    coverage: float = 0.003
+    coverage: float = 0.002
     min_accounts: int = 10
     min_spend: float = 10.0
     ridge: float = 1e-3
@@ -1378,6 +1481,9 @@ class Settings:
     ec2_unit: str = "usd"        # EC2 instances by list-price dollars ("hours": by normalized instance-hours)
     ec2_split: str = "component"  # EC2 instances by component ("family": a coefficient per instance family)
     ec2_era: bool = True          # Xen-era instance families apart from Nitro ones, in each component ("-xen")
+    exclude_regions: str = "me-south-1"  # nonfunctional Regions, left out of the fit (comma-separated)
+    period_months: int = 0        # EC2 instance coefficients per period of this many months (amortization test)
+    grid_prior: bool = True       # Region multipliers pulled towards their grid intensity / price level
     family_spread: float = 0.5    # with families: their expected spread around their component's average (0 = no pull)
 
 
@@ -1406,19 +1512,24 @@ class Dataset:
     hour_price: dict | None = None        # EC2 list $ per normalized instance-hour, by feature and Region
     component_feature: dict | None = None  # "AmazonEC2:compute-storage" -> the feature it was fitted as
     feature_group: dict | None = None      # EC2 instance family feature -> its component ("AmazonEC2:r6i" -> "compute-r")
+    grid: dict | None = None               # Region -> (grid g CO2/kWh, list-price index) for the multipliers' prior
 
 
 SPEND_TEXT = ["month", "account_id", "region", "service", "component", "family", "price_basis", "bucket"]
 CARBON_TEXT = ["month", "account_id", "region", "bucket"]
 
 
-def read_csv_categories(path: Path, text: list, extra: dict | None = None, chunksize: int = 200_000) -> pd.DataFrame:
-    """A CSV with its text columns as categories, read in chunks: a fraction of the memory of Python strings."""
+def read_csv_categories(path: Path, text: list, extra: dict | None = None, chunksize: int = 200_000,
+                        keep=None) -> pd.DataFrame:
+    """A CSV with its text columns as categories, read in chunks: a fraction of the memory of Python strings.
+    keep: a function of a chunk returning the rows to keep, applied before anything is held."""
     head = pd.read_csv(path, nrows=0).columns
     text = [c for c in text if c in head]
     dtype = {c: str for c in text} | (extra or {})
     chunks = []
     for chunk in pd.read_csv(path, dtype=dtype, chunksize=chunksize):
+        if keep is not None:
+            chunk = chunk[keep(chunk).to_numpy(bool)]
         chunks.append(chunk.astype({c: "category" for c in text}))
     if not chunks:
         return pd.read_csv(path, dtype=dtype).astype({c: "category" for c in text})
@@ -1462,6 +1573,42 @@ def _cat(s: pd.Series, f=None) -> pd.Series:
 
 def _text(v) -> str:
     return "" if v is None or (isinstance(v, float) and math.isnan(v)) else str(v)
+
+
+def _launch_components(spend: pd.DataFrame, cfg: Settings):
+    """Instance usage split by its family's launch period within each component ("compute-r-2020-22"), where the
+    component and period hold enough spend and accounts; the rest keeps its component."""
+    fam = _cat(spend["family"], _text)
+    comp = spend["component"]
+    ec2 = (spend["service"] == "AmazonEC2").to_numpy()
+    fc = fam.cat.codes.to_numpy().astype(np.int64)
+    cc = comp.cat.codes.to_numpy().astype(np.int64)
+    fcats, ccats = list(fam.cat.categories), list(comp.cat.categories)
+    width = len(fcats) + 1
+    uk, inv = np.unique(np.where(ec2, cc * width + fc + 1, cc * width), return_inverse=True)
+    cand, base = [], {}
+    for k in uk:
+        c, f = ccats[k // width], (fcats[k % width - 1] if k % width else "")
+        period = launch_period(f) if f and c in INSTANCE_COMPONENTS else ""
+        cand.append(f"{c}-{period}" if period else c)
+        base[cand[-1]] = c
+    names = sorted(set(cand))
+    cpos = {x: i for i, x in enumerate(names)}
+    row_cand = np.array([cpos[x] for x in cand], np.int64)[inv]
+    usd = spend["spend_usd"].to_numpy(float)
+    c_usd = np.bincount(row_cand, weights=usd, minlength=len(names))
+    ac = spend["account_id"].cat.codes.to_numpy().astype(np.int64)
+    n_acc = int(ac.max()) + 1 if len(ac) else 1
+    c_acc = np.bincount(np.unique(row_cand * n_acc + ac) // n_acc, minlength=len(names))
+    total = float(usd[ec2].sum())
+    own = {x for i, x in enumerate(names) if x != base[x] and c_usd[i] >= cfg.coverage * total
+           and c_acc[i] >= cfg.min_accounts}
+    labels = [x if x in own else base[x] for x in names]
+    cats = sorted(set(labels))
+    pos = {x: i for i, x in enumerate(cats)}
+    log.info("EC2 components by launch period: %s", ", ".join(sorted(own)) or "none with enough spend")
+    return (pd.Categorical.from_codes(np.array([pos[x] for x in labels], np.int64)[row_cand], cats),
+            {x: base[x] for x in own})
 
 
 def _family_components(spend: pd.DataFrame, cfg: Settings) -> pd.Categorical:
@@ -1509,7 +1656,8 @@ INSTANCE_COMPONENTS = ("compute", "compute-graviton", "compute-burst", "compute-
 def is_instance_component(c: str) -> bool:
     """compute-r, its Xen-era part compute-r-xen, or the Xen-era catch-all xen."""
     c = str(c)
-    return c in INSTANCE_COMPONENTS or c == "xen" or (c.endswith("-xen") and c[:-4] in INSTANCE_COMPONENTS)
+    return c in INSTANCE_COMPONENTS or c == "xen" or (c.endswith("-xen") and c[:-4] in INSTANCE_COMPONENTS) \
+        or any(c == f"{b}-{label}" for b in INSTANCE_COMPONENTS for _, label in LAUNCH_PERIODS)
 
 
 def _era_components(spend: pd.DataFrame) -> pd.Categorical:
@@ -1546,7 +1694,27 @@ def _feature_groups(features, family_group: dict) -> dict | None:
     return {f: g for f, g in out.items() if sizes[g] > 1} or None
 
 
-def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_services=()) -> Dataset:
+def period_label(month: str, months: int) -> str:
+    """'2024-08' -> '2024H2' for half-years, '2024Q3' for quarters, '2024' for years."""
+    if not re.fullmatch(r"\d{4}-\d{2}", month[:7] if month else ""):
+        return ""  # a category no row uses (missing months)
+    y, mo = int(month[:4]), int(month[5:7])
+    if months == 12:
+        return f"{y}"
+    if months == 6:
+        return f"{y}H{1 + (mo - 1) // 6}"
+    if months == 3:
+        return f"{y}Q{1 + (mo - 1) // 3}"
+    k = (mo - 1) // months
+    return f"{y}P{k + 1}"
+
+
+def excluded_regions(cfg) -> set:
+    raw = cfg.get("exclude_regions", "") if isinstance(cfg, dict) else getattr(cfg, "exclude_regions", "")
+    return {norm_region(r) for r in str(raw or "").split(",") if r.strip()}
+
+
+def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_services=(), grid=None) -> Dataset:
     """Join carbon and spend on account x Region x month x bucket. keep_services bypass the coverage threshold.
 
     Works on category codes rather than strings, so millions of spend rows fit in CloudShell's memory.
@@ -1557,6 +1725,14 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         df["account_id"] = _cat(df["account_id"], lambda a: _text(a).strip().zfill(12))
         df["region"] = _cat(df["region"], norm_region)
         df["month"] = _cat(df["month"], lambda x: _text(x)[:7])
+    excluded = excluded_regions(cfg)
+    if excluded:  # nonfunctional Regions: their carbon reflects a Region out of service, not usage
+        out_c, out_s = carbon["region"].isin(excluded).to_numpy(), spend["region"].isin(excluded).to_numpy()
+        if out_c.any() or out_s.any():
+            log.info("Left out as nonfunctional: %s (%.1f tCO2e, $%s list)", ", ".join(sorted(excluded)),
+                     float(carbon.loc[out_c, "total_lbm_kg"].sum()) / 1000 if "total_lbm_kg" in carbon else 0.0,
+                     f"{float(spend.loc[out_s, 'spend_usd'].sum()):,.0f}")
+        carbon, spend = carbon[~out_c], spend[~out_s]
     for col in CARBON_COLS:
         if col not in carbon:
             carbon[col] = 0.0
@@ -1594,8 +1770,10 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         spend["component"] = pd.Categorical([""] * len(spend))
     spend["component"] = _cat(spend["component"], _text)
     family_group = {}
-    if cfg.ec2_era and cfg.components and "family" in spend:
-        spend["component"] = _era_components(spend)
+    if cfg.ec2_era and cfg.ec2_split != "launch" and cfg.components and "family" in spend:
+        spend["component"] = _era_components(spend)  # a launch-period split already sets the old families apart
+    if cfg.ec2_split == "launch" and cfg.components and "family" in spend:
+        spend["component"], family_group = _launch_components(spend, cfg)
     if cfg.ec2_split == "family" and cfg.components and "family" in spend:
         spend["component"], family_group = _family_components(spend, cfg)
 
@@ -1721,6 +1899,26 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
                 sh[names[lut[rc]]] = sh.get(names[lut[rc]], 0.0) + float(usd_r[rc] / usd_r.sum())
             service_mix[f] = {k: round(v, 6) for k, v in sh.items()}
         used = np.unique(f_row)  # drop the features now spread over their Regions
+        remap = np.full(len(names), -1, np.int32)
+        remap[used] = np.arange(len(used))
+        names, f_row = [names[i] for i in used], remap[f_row]
+        fidx = {f: i for i, f in enumerate(names)}
+
+    # Amortization test: EC2 instance features get one coefficient per period ("AmazonEC2:highmem-xen#2024H1")
+    if cfg.period_months > 0:
+        plab = np.array([period_label(str(x), cfg.period_months) for x in m_cat.categories], object)
+        for i, f in enumerate(list(names)):
+            part = f.split(":", 1)[1] if f.startswith("AmazonEC2:") and "@" not in f else ""
+            if not part or not (is_instance_component(part) or part in family_group):
+                continue
+            rows = np.flatnonzero(f_row == i)
+            labels = plab[m_row[rows]]
+            for lab in sorted(set(labels)):
+                name = f"{f}#{lab}"
+                fidx[name] = len(names)
+                names.append(name)
+                f_row[rows[labels == lab]] = fidx[name]
+        used = np.unique(f_row)
         remap = np.full(len(names), -1, np.int32)
         remap[used] = np.arange(len(used))
         names, f_row = [names[i] for i in used], remap[f_row]
@@ -1854,6 +2052,7 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         hour_price=hour_price,
         component_feature=component_feature,
         feature_group=_feature_groups(features, family_group),
+        grid=load_grid() if grid is None else grid,
     )
 
 
@@ -1879,7 +2078,7 @@ def _prior_offsets(alpha, beta, prior):
 
 def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
                  alpha_start=None, beta_init=None, prior=None, fixed=None, alpha_rows=None, groups=None,
-                 unscaled=None, fused=None, max_iter=100, tol=1e-6):
+                 unscaled=None, fused=None, region_prior=None, max_iter=100, tol=1e-6):
     """Alternating non-negative least squares for y ~ alpha[ridx] * (X @ beta).
 
     Without a prior, beta is shrunk lightly towards the pooled intensity and alpha towards the
@@ -1896,6 +2095,9 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
     towards the set's spend-weighted average, as by a prior of that relative spread, against the fit's own noise
     (inflated by the design effect, rows per account, since an account's errors persist across its rows). A
     well-measured feature barely moves; a sparse one leans on its siblings (EC2 families within a component).
+    `region_prior` = (target per Region, relative spread per Region, accounts per Region): each multiplier is
+    pulled towards its target as by a prior of that spread, against the noise of the Region's own rows and its
+    number of accounts, so a Region with few accounts or a poor fit leans on its grid intensity and price level.
     """
     n_regions, p = len(region_spend), X.shape[1]
     fixed = np.zeros(n_regions, bool) if fixed is None else np.asarray(fixed, bool)
@@ -1919,19 +2121,22 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
     # Sufficient statistics per Region, computed once: every step below needs only these
     Gr, hr = np.zeros((n_regions, p, p)), np.zeros((n_regions, p))
     Ga, ha = (Gr, hr) if alpha_rows is None else (np.zeros((n_regions, p, p)), np.zeros((n_regions, p)))
+    yya, na = np.zeros(n_regions), np.zeros(n_regions)  # each multiplier's own rows: sum of w y^2, count
     for r in np.unique(ridx[w > 0]):
         m = (ridx == r) & (w > 0)
         Xm = X[m]
         Xw = Xm * w[m][:, None]
         Gr[r], hr[r] = Xw.T @ Xm, Xw.T @ y[m]
+        sel = np.ones(int(m.sum()), bool)
         if alpha_rows is not None and alpha_rows[r] is not None:
             sel = alpha_rows[r][m]
             Ga[r], ha[r] = Xw[sel].T @ Xm[sel], Xw[sel].T @ y[m][sel]
         elif alpha_rows is not None:
             Ga[r], ha[r] = Gr[r], hr[r]
+        yya[r], na[r] = float((w[m][sel] * y[m][sel] ** 2).sum()), float(sel.sum())
         del Xm, Xw
     unsc = np.zeros(p, bool) if unscaled is None else np.asarray(unscaled, bool)
-    if fused:
+    if fused or region_prior is not None:
         yy, n_rows = float((w * y * y).sum()), int((w > 0).sum())
     G = np.zeros((p, p))
     it = 0
@@ -1984,6 +2189,17 @@ def fit_bilinear(X, y, ridx, w, region_spend, ridge, alpha_shrink, alpha0,
             kp = prior["sigma2_a"] / np.maximum(ap ** 2 * prior["vA"], 1e-300)
             a_target = np.where(prior["mA"], ap, a_target)
             kap = np.where(prior["mA"], kp, kap)
+        if region_prior is not None and (it > 1 or beta_init is not None):  # needs a fit to measure the noise against
+            t_r, tau_r, acc_r = region_prior
+            # each Region's residual variance on its multiplier's rows, at the current multiplier
+            # sum w (y - a X bs - X bu)^2, with num = ha.bs - bs'Ga bu and den = bs'Ga bs
+            ssr = yya - 2 * alpha * num + alpha ** 2 * den - 2 * np.einsum("ri,i->r", ha, bu) \
+                + np.einsum("rij,i,j->r", Ga, bu, bu)
+            sig_r = np.maximum(ssr, 0.0) / np.maximum(na - 1, 1)
+            deff_r = na / np.maximum(acc_r, 1)  # an account's errors persist across its rows
+            has = np.isfinite(t_r) & (t_r > 0) & ~fixed & (na > 0) & ((~prior["mA"]) if prior is not None else True)
+            lam = sig_r * deff_r / np.maximum((tau_r * np.where(has, t_r, 1.0)) ** 2, 1e-300)
+            a_target, kap = np.where(has, t_r, a_target), np.where(has, lam, kap)
         alpha_new = np.where(den + kap > 0, (num + kap * a_target) / np.maximum(den + kap, 1e-300), a_target)
         alpha_new = np.where(fixed, 1.0, np.maximum(alpha_new, 0.0))
 
@@ -2057,14 +2273,72 @@ def fit_group(ds: Dataset, y, w, mult, cfg: Settings, prior=None, group=None):
         deff = float(m.sum()) / max(len(np.unique(ds.account[m])), 1)  # rows per account
         fused = (sets, cfg.family_spread, deff)
     res = fit_bilinear(*args, fixed=fixed, alpha_rows=alpha_rows, groups=groups, unscaled=unscaled, fused=fused)
+    rp, calib = None, None
+    if cfg.grid_prior and ds.grid:
+        calib = calibrate_region_prior(ds, res["alpha"], region_spend, group, cfg, mult)
+        if calib is not None:
+            rp = (calib["target"], calib["tau"], calib["accounts"])
+            res = fit_bilinear(*args, alpha_start=res["alpha"], beta_init=res["beta"], fixed=fixed, alpha_rows=alpha_rows,
+                               groups=groups, unscaled=unscaled, fused=fused, region_prior=rp)
     if prior is not None:
         res = fit_bilinear(*args, alpha_start=res["alpha"], beta_init=res["beta"], prior=prior, fixed=fixed,
-                           alpha_rows=alpha_rows, groups=groups, unscaled=unscaled, fused=fused)
+                           alpha_rows=alpha_rows, groups=groups, unscaled=unscaled, fused=fused, region_prior=rp)
+    res["region_prior"] = calib
     alpha = np.where(region_spend > 0, res["alpha"], np.nan)  # Region absent from this sample
     beta = res["beta"]
     if cfg.other_level == "account":
         beta = _refit_other_by_account(ds, y, mult, alpha, beta, cfg, prior, res, group)
     return alpha, beta, res
+
+
+GRID_TAU_FLOOR, GRID_TAU_CAP = 0.15, 1.0
+
+
+def _grid_x(ds: Dataset, name: str, group: str) -> float:
+    """What a Region's multiplier should scale with: scope 2 follows grid intensity / price level; scope 1 and 3,
+    mostly hardware and buildings, follow 1 / price level. NaN when the Region is not in the grid table."""
+    base = str(name).split("@")[0]
+    if _is_global(base) or base not in (ds.grid or {}):
+        return float("nan")
+    ef, pidx = ds.grid[base]
+    if not np.isfinite(pidx):  # no price table: your own list price per normalized hour, else none
+        pidx = (ds.hour_price or {}).get("region_index", {}).get(base, 1.0)
+    return (ef if group != "scope1_3_lbm" else 1.0) / max(pidx, 1e-6)
+
+
+def calibrate_region_prior(ds: Dataset, alpha, region_spend, group, cfg: Settings, mult=None) -> dict | None:
+    """Targets for the Region multipliers, from grid intensity and price level, scaled to the multipliers of the
+    Regions you use well (spend-weighted, on the log scale), with the spread those Regions show around them.
+    Separately for the Other bucket's own multipliers. None when fewer than 3 Regions are well measured."""
+    m = mult > 0 if mult is not None else np.ones(len(ds.ridx), bool)
+    acc = np.zeros(len(ds.regions))
+    for r in np.unique(ds.ridx[m]):
+        acc[r] = len(np.unique(ds.account[m & (ds.ridx == r)]))
+    target, tau = np.full(len(ds.regions), np.nan), np.full(len(ds.regions), np.nan)
+    out = {"k": {}, "spread": {}, "regions_used": {}, "all": {}}
+    for part, suffix in (("main", ""), ("other", OTHER_REGION_SUFFIX)):
+        idx = [r for r, n in enumerate(ds.regions) if n.endswith(OTHER_REGION_SUFFIX) == bool(suffix)]
+        x = np.array([_grid_x(ds, ds.regions[r], group) for r in idx])
+        a = np.asarray(alpha, float)[idx]
+        well = np.isfinite(a) & (a > 0) & np.isfinite(x) & (x > 0) & (acc[idx] >= cfg.min_accounts)
+        if well.sum() < 3:
+            continue
+        lr = np.log(a[well]) - np.log(x[well])
+        wts = np.asarray(region_spend, float)[idx][well]
+        k = float(np.average(lr, weights=wts if wts.sum() > 0 else None))
+        spread = float(np.clip(np.sqrt(np.mean((lr - k) ** 2)), GRID_TAU_FLOOR, GRID_TAU_CAP))
+        for j, r in enumerate(idx):
+            if np.isfinite(x[j]) and x[j] > 0:
+                target[r], tau[r] = np.exp(k) * x[j], spread
+        for name in ds.grid:  # every Region of the table, for predict
+            xv = _grid_x(ds, name + suffix, group)
+            if np.isfinite(xv) and xv > 0:
+                out["all"][name + suffix] = round(float(np.exp(k) * xv), 6)
+        out["k"][part], out["spread"][part], out["regions_used"][part] = round(k, 6), round(spread, 4), int(well.sum())
+    if not out["k"]:
+        return None
+    out["target"], out["tau"], out["accounts"] = target, tau, acc
+    return out
 
 
 def _penalized_nnls(G, h, lam, target):
@@ -2396,6 +2670,8 @@ def run_fit(ds: Dataset, cfg: Settings, out_dir: Path, prior_doc: dict | None = 
         "feature_global_only": dict(zip(ds.features, map(bool, ds.feature_global))),
         "service_mix": ds.service_mix or {},
         "ec2_hour_price": ds.hour_price,
+        "region_prior": {g: {k: v for k, v in (f[2].get("region_prior") or {}).items() if k in ("k", "spread", "regions_used", "all")}
+                         for g, f in own.items()},
         "component_feature": ds.component_feature or {},
         "regions": ds.regions,
         "region_accounts": {r: int(n) for r, n in ds.region_accounts.items()},
@@ -2447,7 +2723,7 @@ DIAGNOSE_SPECS = [  # label, settings that differ from the defaults
     ("components, one multiplier set", {"alpha_buckets": "all", "split_alpha": False, "ec2_era": False}),
     ("components, Other's own multipliers", {"ec2_era": False}),
     ("same, Xen-era instances apart", {}),
-    ("same, families pulled to component", {"ec2_split": "family", "ec2_era": False}),
+    ("same, by launch period", {"ec2_split": "launch"}),
     ("same, Xen apart, families pulled", {"ec2_split": "family"}),
 ]
 DIAGNOSE_KEYS = ("components", "cross_bucket", "alpha_buckets", "other_level", "split_alpha", "ec2_unit", "ec2_split",
@@ -2456,7 +2732,7 @@ PREPARE_KEYS = ("components", "cross_bucket", "other_level", "split_alpha", "ec2
 DIAGNOSE_POWERS = (1.0, 0.5, 0.0)
 
 
-def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
+def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=None) -> str:
     """Compare model specifications on the same data, quickly: one fit and one cross-validation each."""
     from dataclasses import replace
 
@@ -2465,7 +2741,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
     say = lines.append
 
     base_cfg = replace(cfg, components=False, cross_bucket=False)
-    ds0 = prepare(carbon, spend, base_cfg)
+    ds0 = prepare(carbon, spend, base_cfg, grid=grid)
     say(f"Window {ds0.months[0]} to {ds0.months[-1]}, carbon model {ds0.model_version}: {ds0.info['accounts']} accounts, "
         f"{ds0.info['regions']} Regions, {ds0.info['rows_used']} rows")
 
@@ -2552,7 +2828,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
         if spec["ec2_unit"] == "hours" and not has_hours:
             say(f"   {label:<36} skipped: spend.csv has no normalized hours (rerun pull with --skip-carbon)")
             continue
-        if spec["ec2_split"] == "family" and not has_family:
+        if spec["ec2_split"] != "component" and not has_family:
             say(f"   {label:<36} skipped: spend.csv has no instance families (rerun pull with --skip-carbon)")
             continue
         if not (spec["components"] and has_family):
@@ -2565,7 +2841,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
         key = tuple(spec[k] for k in PREPARE_KEYS)
         if key not in prepared:
             prepared.clear()  # one prepared dataset at a time, besides the best ones
-            prepared[key] = prepare(carbon, spend, replace(cfg, **{k: spec[k] for k in PREPARE_KEYS}))
+            prepared[key] = prepare(carbon, spend, replace(cfg, **{k: spec[k] for k in PREPARE_KEYS}), grid=grid)
         ds = prepared[key]
         for power in DIAGNOSE_POWERS:
             c = replace(cfg, **spec, weight_power=power, bootstrap=0)
@@ -2582,7 +2858,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
                 best = run
             if spec["components"] and better(run, best_comp):
                 best_comp = run
-            if spec["ec2_split"] == "family" and better(run, family_view):
+            if spec["ec2_split"] != "component" and better(run, family_view):
                 family_view = {k: v for k, v in run.items() if k not in ("ds", "fits")} | _ec2_view(ds, fits)
             say(f"   {label:<36}{power:8.1f}{pct(cal.get('EC2')):>7}{pct(ec2_out):>9}{pct(cal.get('S3')):>7}"
                 f"{pct(cal.get('Other')):>7}{pct(cv['other_wape_model']):>9}{pct(cv['other_wape_baseline']):>9}"
@@ -2629,7 +2905,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings) -> str:
 
     if family_view:  # 3b. EC2 by instance family, whichever family option did best
         v = family_view
-        say(f"\n3b. EC2 by instance family ({v['label']}, weights {v['power']:.1f}): EC2 in-sample WAPE "
+        say(f"\n3b. EC2 by instance family or launch period ({v['label']}, weights {v['power']:.1f}): EC2 in-sample WAPE "
             + ", ".join(f"{g} {pct(x).strip()}" for g, x in v["wape"].items())
             + f", on held-out accounts {pct(v['ec2_out']).strip()}. kg per list-price $ at alpha = 1, and per normalized hour")
         say(f"   {'component':<18}{'feature':<28}{'share':>7}{'accts':>7}{'$/hour':>9}{'scope2':>9}{'s1+3':>9}{'total':>9}{'g/hour':>9}")
@@ -2662,9 +2938,149 @@ def _fit_flags(c: Settings) -> list:
         out.append("--split-alpha" if c.split_alpha else "--shared-alpha")
     if c.ec2_era != d.ec2_era:
         out.append("--ec2-era" if c.ec2_era else "--no-ec2-era")
-    if c.ec2_split == "family" and c.family_spread != d.family_spread:
+    if c.ec2_split != "component" and c.family_spread != d.family_spread:
         out.append(f"--family-spread {c.family_spread:g}")
     return out
+
+
+def region_check(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=None, top: int = 15) -> str:
+    """How well grid intensity and price level stand in for a Region's own data.
+
+    1. Each Region's fitted multipliers next to those its grid and price level give, scaled to your Regions.
+    2. Each of your main Regions held out in turn: the model is refitted without it, and its carbon predicted
+       with the grid-based multipliers, against the average Region's (multiplier 1), as a Region you never used.
+    """
+    from dataclasses import replace
+
+    pct = lambda x: "  n/a" if x is None or not np.isfinite(x) else f"{100 * x:+5.0f}%"
+    ds = prepare(carbon, spend, replace(cfg, grid_prior=True), grid=grid)
+    if not ds.grid:
+        return "No grid table (grid/grid_intensity.csv): nothing to compare."
+    w = _weights(ds, cfg)
+    full = np.ones(len(ds.row_spend))
+    fits = {g: fit_group(ds, y, w, full, cfg) for g, y in ds.targets.items()}
+    lines = []
+    say = lines.append
+    rs = np.bincount(ds.ridx, weights=ds.row_spend, minlength=len(ds.regions))
+    say("1. Region multipliers, fitted on your data and from grid intensity / price level (spend-weighted fit on the "
+        "log scale, Regions with 10 accounts or more)")
+    for g, f in fits.items():
+        c = f[2].get("region_prior")
+        if c:
+            say(f"   {g}: " + "; ".join(f"{part} multipliers: {c['regions_used'][part]} Regions, spread {c['spread'][part]:.0%}"
+                                      for part in c["k"]))
+    groups = [g for g in ("scope2_lbm", "scope1_3_lbm", "total_lbm") if g in fits]
+    say(f"   {'Region':<20}{'accts':>6}{'list $k':>9}{'g/kWh':>7}{'price':>7}"
+        + "".join(f"{('s2' if g == 'scope2_lbm' else 's1+3' if g == 'scope1_3_lbm' else 'total') + ' fit':>10}{'grid':>7}" for g in groups))
+    for r in np.argsort(-rs):
+        name = ds.regions[r]
+        if _is_global(name):
+            continue
+        base = name.split("@")[0]
+        ef, pidx = ds.grid.get(base, (np.nan, np.nan))
+        if not np.isfinite(pidx):
+            pidx = (ds.hour_price or {}).get("region_index", {}).get(base, np.nan)
+        cells = ""
+        for g in groups:
+            c = fits[g][2].get("region_prior") or {}
+            t = c.get("all", {}).get(name, np.nan)
+            cells += f"{fits[g][0][r]:10.2f}{t:7.2f}"
+        say(f"   {name:<20}{ds.region_accounts.get(name, 0):6d}{rs[r] / 1000:9.0f}{ef:7.0f}{pidx:7.2f}{cells}")
+
+    # 2. Held out
+    real = [n for n in ds.regions if not _is_global(n) and not n.endswith(OTHER_REGION_SUFFIX)]
+    real = [n for n in real if ds.region_accounts.get(n, 0) >= cfg.min_accounts]
+    real.sort(key=lambda n: -rs[ds.regions.index(n)])
+    say(f"\n2. Each Region held out: the model refitted without it, its carbon predicted as a Region you never used")
+    say(f"   {'Region':<20}{'actual t':>10}{'grid':>8}{'flat':>8}{'accounts, grid':>16}{'flat':>7}")
+    errs = {"grid": [], "flat": [], "weight": []}
+    for name in real[:top]:
+        idx = [i for i, n in enumerate(ds.regions) if n.split("@")[0] == name]
+        rows = np.isin(ds.ridx, idx)
+        mult = (~rows).astype(float)
+        actual = sum(y[rows] for y in ds.targets.values())
+        pred = {"grid": np.zeros(rows.sum()), "flat": np.zeros(rows.sum())}
+        for g, y in ds.targets.items():
+            a, b, res = fit_group(ds, y, w, mult, cfg)
+            c = res.get("region_prior") or {}
+            for kind in pred:
+                ak = a.copy()
+                for i in idx:
+                    ak[i] = c.get("all", {}).get(ds.regions[i], 1.0) if kind == "grid" else 1.0
+                pred[kind] += predict_rows(ds, ak, b, rows)
+        tot = float(actual.sum())
+        if tot <= 0:
+            continue
+        e = {k: float(v.sum()) / tot - 1 for k, v in pred.items()}
+        aw = {k: account_wape(ds.account[rows], actual, v) for k, v in pred.items()}
+        say(f"   {name:<20}{tot / 1000:10.1f}{pct(e['grid']):>8}{pct(e['flat']):>8}{100 * aw['grid']:15.0f}%{100 * aw['flat']:6.0f}%")
+        errs["grid"].append(abs(e["grid"]))
+        errs["flat"].append(abs(e["flat"]))
+        errs["weight"].append(tot)
+        log.info("Regions: %s held out", name)
+    if errs["weight"]:
+        wt = np.array(errs["weight"])
+        say(f"   Region totals off by, carbon-weighted: grid {100 * np.average(errs['grid'], weights=wt):.0f}%, "
+            f"flat {100 * np.average(errs['flat'], weights=wt):.0f}%; median: grid {100 * np.median(errs['grid']):.0f}%, "
+            f"flat {100 * np.median(errs['flat']):.0f}%")
+    return "\n".join(lines)
+
+
+def amortization(data_dir: Path, cfg: Settings) -> str:
+    """EC2 instance coefficients period by period, Scope 2 apart from Scope 1+3, from the EC2 and S3 buckets only.
+
+    AWS writes server racks off over 6 years. If that is why old hardware carries little, Scope 1+3 per dollar
+    falls over time for families AWS no longer deploys, as their last racks pass 6 years, while Scope 2 (the
+    electricity, which ageing does not change) stays flat; families still being deployed stay flat in both.
+    """
+    from dataclasses import replace
+
+    keep = lambda d: d["bucket"].isin(["EC2", "S3"])
+    carbon = read_csv_categories(data_file(data_dir, "carbon.csv"), CARBON_TEXT, {"model_version": str}, keep=keep)
+    spend = read_csv_categories(data_file(data_dir, "spend.csv"), SPEND_TEXT,
+                                keep=lambda d: d["service"].isin(["AmazonEC2", "AmazonS3"]))
+    c = replace(cfg, cross_bucket=False, other_level="row")
+    ds = prepare(carbon, spend, c)
+    del carbon, spend
+    w = _weights(ds, c)
+    full = np.ones(len(ds.row_spend))
+    fits = {g: fit_group(ds, y, w, full, c) for g, y in ds.targets.items()}
+    draws = bootstrap(ds, c, w) if c.bootstrap else None
+    periods = sorted({f.split("#", 1)[1] for f in ds.features if "#" in f})
+    bases = []
+    for f in ds.features:
+        b = f.split("#", 1)[0]
+        if "#" in f and b not in bases:
+            bases.append(b)
+    usd = dict(zip(ds.features, ds.feature_stats["spend_usd"]))
+    bases.sort(key=lambda b: -sum(usd.get(f"{b}#{p}", 0.0) for p in periods))
+    lines = [f"Amortization test: EC2 instance coefficients per period, kg per list-price $ at alpha = 1, "
+             f"{ds.months[0]} to {ds.months[-1]}, {ds.info['accounts']} accounts"
+             + (f"; brackets: last period / first, 5 to 95% over {c.bootstrap} bootstrap draws" if draws else ""),
+             "Amortization predicts: for families AWS no longer deploys, scope 1+3 falls while scope 2 stays flat."]
+    say = lines.append
+    say(f"   {'feature':<34}{'scope':<7}" + "".join(f"{p:>9}" for p in periods) + f"{'last/first':>22}")
+    groups = [g for g in ("scope2_lbm", "scope1_3_lbm") if g in fits]
+    for b in bases:
+        cols = [ds.features.index(f"{b}#{p}") if f"{b}#{p}" in ds.features else None for p in periods]
+        present = [j for j in cols if j is not None]
+        if len(present) < 2:
+            continue
+        for g in groups:
+            beta = fits[g][1]
+            vals = "".join(f"{beta[j]:9.4f}" if j is not None else f"{'':9}" for j in cols)
+            first, last = present[0], present[-1]
+            ratio = beta[last] / beta[first] if beta[first] > 0 else float("nan")
+            band = ""
+            if draws:
+                bd = draws[g]["beta"]
+                r = np.where(bd[:, first] > 0, bd[:, last] / np.maximum(bd[:, first], 1e-300), np.nan)
+                if np.isfinite(r).sum() >= 5:
+                    lo, hi = np.nanpercentile(r, [5, 95])
+                    band = f" [{lo:.2f}-{hi:.2f}]"
+            label = "2" if g == "scope2_lbm" else "1+3"
+            say(f"   {b if g == groups[0] else '':<34}{label:<7}{vals}{ratio:9.2f}{band:>13}")
+    return "\n".join(lines)
 
 
 def _ec2_view(ds: Dataset, fits: dict) -> dict:
@@ -2797,6 +3213,9 @@ def instance_line(model: dict, region: str, instance: str, hours: float) -> tupl
     cf = model.get("component_feature", {})
     if mt["family"] in XEN_FAMILIES and f"AmazonEC2:{comp}-xen" in cf:
         comp = f"{comp}-xen"
+    period = launch_period(mt["family"])
+    if period and f"AmazonEC2:{comp}-{period}" in cf:
+        comp = f"{comp}-{period}"
     feature = cf.get(f"AmazonEC2:{mt['family']}") or cf.get(f"AmazonEC2:{comp}", f"AmazonEC2:{comp}")
     nh = hours * factor
     if feature in known and feature in model["features"]:
@@ -2828,8 +3247,11 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
     bases = {feature_base(f) for f in feats}
     split = any(str(r).endswith(OTHER_REGION_SUFFIX) for r in model["regions"])
 
+    nonfunctional = excluded_regions(model.get("settings", {}))
     for _, line in project.iterrows():
         region, service = norm_region(line["region"]), _text(line.get("service")).strip()
+        if region in nonfunctional:
+            raise SystemExit(f"Region {region} is flagged nonfunctional in this model (--exclude-regions): no estimate")
         instance = _text(line.get("instance")).strip()
         given = None  # an instance line's features, decided by instance_line
         if instance:
@@ -2928,6 +3350,13 @@ def predict_project(model: dict, project: pd.DataFrame) -> pd.DataFrame:
                     q = p["prior_only_regions"][name]
                     warn(f"Region '{name}': no data of your own, using the pooled multiplier")
                     return q["alpha"], q["alpha"] * np.exp(rng.normal(0, q["log_sd"], nd))
+                gp = model.get("region_prior", {}).get(g) or {}
+                if name in gp.get("all", {}):
+                    t = gp["all"][name]
+                    sd = gp["spread"]["other" if name.endswith(OTHER_REGION_SUFFIX) else "main"]
+                    warn(f"Region '{name}': no usage of your own; multiplier from its grid intensity and price level, "
+                         f"scaled to your Regions (spread {sd:.0%})")
+                    return t, t * np.exp(rng.normal(0, sd, nd))
                 warn(f"Region '{name}' not in the model; using the average Region (alpha = 1)")
                 return 1.0, np.ones(nd)
 
@@ -2976,9 +3405,9 @@ def export_contribution(model: dict, contributor: str) -> dict:
         if len(Bd) < MIN_EXPORT_DRAWS:
             raise SystemExit(f"Export needs at least {MIN_EXPORT_DRAWS} bootstrap draws; refit with --bootstrap 50")
 
-        def entry(point, d, n_accounts):
+        def entry(point, d, n_accounts, minimum=MIN_EXPORT_ACCOUNTS):
             d = d[np.isfinite(d)]
-            if point is None or point <= 0 or n_accounts < MIN_EXPORT_ACCOUNTS:
+            if point is None or point <= 0 or n_accounts < minimum:
                 return None
             if len(d) < 0.8 * len(Bd) or (d <= 0).mean() > 0.05:
                 return None  # not identified in enough bootstrap samples
@@ -2986,10 +3415,13 @@ def export_contribution(model: dict, contributor: str) -> dict:
             return round(float(np.log(point)), 6), round(max(se, SE_FLOOR), 6), account_band(n_accounts)
 
         regions, services = {}, {}
+        st = model.get("settings", {})
+        # with the grid prior, thin Regions' multipliers lean on it: share only those your own data measures
+        region_min = max(MIN_EXPORT_ACCOUNTS, int(st.get("min_accounts", 10))) if st.get("grid_prior") else MIN_EXPORT_ACCOUNTS
         for r, name in enumerate(model["regions"]):
             if _is_global(name):  # fixed at 1 by construction: nothing to share
                 continue
-            e = entry(p["alpha"][r], A[:, r], model["region_accounts"].get(name, 0))
+            e = entry(p["alpha"][r], A[:, r], model["region_accounts"].get(name, 0), region_min)
             if e:
                 regions[name] = {"log_alpha": e[0], "se": e[1], "accounts": e[2]}
         for j, f in enumerate(model["features"]):
@@ -3412,7 +3844,8 @@ def simulate(out_dir: Path, n_companies=1, n_accounts=500, n_months=12, seed=7, 
 # ---------------------------------------------------------------------------
 
 def _fit_settings(args) -> Settings:
-    cfg = Settings(**{k: getattr(args, k) for k in Settings.__dataclass_fields__})
+    d = Settings()
+    cfg = Settings(**{k: getattr(args, k, getattr(d, k)) for k in Settings.__dataclass_fields__})
     cfg.months = cfg.months or None
     return cfg
 
@@ -3471,8 +3904,14 @@ def main(argv=None):
                         help="no Other-bucket coefficient for EC2 volumes, snapshots, NAT and transfer")
         sp.add_argument("--ec2-unit", choices=["hours", "usd"], default=d.ec2_unit,
                         help="EC2 instances by list-price dollars (default) or by normalized instance-hours")
-        sp.add_argument("--ec2-split", choices=["component", "family"], default=d.ec2_split,
-                        help="EC2 instances by component (default) or with a coefficient per instance family")
+        sp.add_argument("--ec2-split", choices=["component", "family", "launch"], default=d.ec2_split,
+                        help="EC2 instances by component (default), with a coefficient per instance family, or per "
+                             "component and family launch period (launch)")
+        sp.add_argument("--no-grid-prior", dest="grid_prior", action="store_false",
+                        help="no prior from grid intensity and price level for the Region multipliers")
+        sp.add_argument("--exclude-regions", default=d.exclude_regions,
+                        help="nonfunctional Regions left out of the fit, comma-separated (default me-south-1, Bahrain, "
+                             "out of service since the strikes of March and April 2026); '' keeps every Region")
         sp.add_argument("--ec2-era", dest="ec2_era", action="store_true", default=d.ec2_era,
                         help="fit Xen-era instance families (x1, x1e, m4, t2, c4, r4...) apart from Nitro ones (default)")
         sp.add_argument("--no-ec2-era", dest="ec2_era", action="store_false",
@@ -3496,6 +3935,15 @@ def main(argv=None):
 
     pd_ = sub.add_parser("diagnose", help="compare fit options quickly on your data (no files written)")
     fit_settings_args(pd_)
+
+    pg = sub.add_parser("regions", help="Region multipliers against grid intensity, and each Region held out")
+    fit_settings_args(pg)
+    pg.add_argument("--top", type=int, default=15, help="Regions held out, by spend (default 15)")
+
+    pa = sub.add_parser("amortization", help="EC2 instance coefficients period by period, to test hardware write-off")
+    fit_settings_args(pa)
+    pa.set_defaults(months=0, bootstrap=20)
+    pa.add_argument("--period", dest="period_months", type=int, default=6, help="months per period (default 6)")
 
     pk = sub.add_parser("check", help="compare the saved pull with Cost Explorer's totals; inspect accounts")
     pk.add_argument("--data", default="data", type=Path)
@@ -3545,6 +3993,11 @@ def main(argv=None):
             pull_spend_ce(session, args.start, args.end, args.price_cache, args.out / "checkpoint", args.workers,
                           args.fresh, args.out / "unpriced.csv", spend_path=args.out / "spend.csv.gz",
                           marketplace=args.marketplace)
+            try:  # Region price levels, for the grid prior of the Region multipliers
+                reference_prices(session, args.price_cache.with_name("region_prices.csv")).to_csv(
+                    args.out / "region_prices.csv", index=False)
+            except Exception as err:  # never lose a pull for it
+                log.warning("Region price levels not fetched (%s); the grid prior uses your own prices", err)
         else:
             if not args.focus_table:
                 raise SystemExit("--focus-table is required with --source focus")
@@ -3560,13 +4013,19 @@ def main(argv=None):
         if prior_doc:
             for grp in load_prior_groups(prior_doc, args.self_id).values():
                 keep |= set(grp.get("services", {}))
-        ds = prepare(*load_csvs(args.data), cfg, keep_services=keep)
+        ds = prepare(*load_csvs(args.data), cfg, keep_services=keep, grid=load_grid(args.data))
         validation = run_fit(ds, cfg, args.out, prior_doc, args.self_id)
         print_summary(ds, validation, cfg)
         print(f"Model and reports written to {args.out}/")
 
     elif args.cmd == "diagnose":
-        print(diagnose(*load_csvs(args.data), _fit_settings(args)))
+        print(diagnose(*load_csvs(args.data), _fit_settings(args), grid=load_grid(args.data)))
+
+    elif args.cmd == "regions":
+        print(region_check(*load_csvs(args.data), _fit_settings(args), grid=load_grid(args.data), top=args.top))
+
+    elif args.cmd == "amortization":
+        print(amortization(args.data, _fit_settings(args)))
 
     elif args.cmd == "check":
         if not args.offline:
