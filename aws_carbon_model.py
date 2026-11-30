@@ -65,7 +65,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.2"
+SCRIPT_VERSION = "0.3.4"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -148,9 +148,10 @@ INSTANCE_HOURS_RE = re.compile(r"^(?P<pre>[A-Z0-9]+-)?(?:BoxUsage|SpotUsage|Dedi
                                r":(?P<family>[a-z0-9-]+)\.(?P<size>[a-z0-9-]+)$")
 SIZE_FACTORS = {"nano": 0.25, "micro": 0.5, "small": 1.0, "medium": 2.0, "large": 4.0, "xlarge": 8.0}
 HOST_USAGE_RE = re.compile(r"^(?:[A-Z0-9]+-)?HostUsage:(?P<family>[a-z0-9-]+)$")
-# Instance families on Xen-era hardware: those not on AWS's list of instances built on the Nitro System
+# Instance families built for Xen-era hardware: those not on AWS's list of instances built on the Nitro System
 # (docs.aws.amazon.com/ec2/latest/instancetypes/ec2-nitro-instances.html). A closed list: no new family is Xen-based.
-# i3.metal is on Nitro, but its family is counted here with the virtualized sizes.
+# i3.metal is on Nitro, but its family is counted here with the virtualized sizes. Most of them have since moved
+# to Nitro hardware (MIGRATION_YEARS); x1, x1e, i3, d2, h1, p2, p3, g3 and f1 were in no announced wave.
 # First availability of instance families, from AWS launch announcements (to the year). Families not listed take
 # the year of their generation number for m, c, r and t; others have no launch period and stay in their component.
 LAUNCH_YEARS = {
@@ -203,8 +204,50 @@ def launch_period(family) -> str:
     return "" if y is None else next(label for last, label in LAUNCH_PERIODS if y <= last)
 
 
+def migration_years(settings=None) -> dict:
+    """Family -> the year AWS moved it to Nitro hardware: the announced waves, corrected or extended by the
+    settings' "moved" pairs ("x1=2025,r4=2026"; a year of 0 removes a family; "none" adds nothing). Empty when
+    the settings turn the migration split off. Takes Settings or a model's settings dict."""
+    st = settings if isinstance(settings, dict) else (vars(settings) if settings is not None else {})
+    if not st.get("ec2_migration", True):
+        return {}
+    years = dict(MIGRATION_YEARS)
+    for pair in str(st.get("moved", OBSERVED_MOVES) or "").split(","):
+        if "=" in pair:
+            family, year = (x.strip() for x in pair.split("=", 1))
+            if int(year) > 0:
+                years[family] = int(year)
+            else:
+                years.pop(family, None)
+    return years
+
+
+def migrated(family, year, years=None) -> bool:
+    """True when the family counts as running on Nitro hardware that year: from the year after its move."""
+    wave = (migration_years() if years is None else years).get(family)
+    return wave is not None and year is not None and int(year) > wave
+
+
 XEN_FAMILIES = frozenset({"t1", "t2", "m1", "m2", "m3", "m4", "c1", "c3", "c4", "cc1", "cc2", "cg1", "cr1", "r3", "r4",
                           "x1", "x1e", "i2", "i3", "d2", "h1", "hs1", "g2", "g3", "g3s", "p2", "p3", "f1"})
+# AWS moved previous-generation families onto Nitro hardware in waves, host by host during scheduled maintenance,
+# keeping them transparent to customers (What's New, November 2022; re:Invent 2022 CMP404): M1, M2 and M3 in 2022;
+# C1, C3, I2, R3 and T1 in 2023; C4, M4, R4 and T2 in 2024. AWS's figures carry their hours near zero in both
+# scopes afterwards, which no physical cause explains (the hours still draw power): an allocation effect, likely
+# from charging each instance type its original rack type, retired and written off. From the year after its
+# wave, a family's usage is fitted apart ("-pg", previous generation on Nitro) from families on their own hardware.
+MIGRATION_YEARS = {"m1": 2022, "m2": 2022, "m3": 2022, "c1": 2023, "c3": 2023, "i2": 2023, "r3": 2023, "t1": 2023,
+                   "c4": 2024, "m4": 2024, "r4": 2024, "t2": 2024}
+# Moves seen in the data but never announced, added by default (--moved): x1 and x1e, in no wave, fade to zero in
+# both scopes through 2025 on the real estate, as t2 does after its wave. The waves are approximate dates anyway:
+# AWS's figures follow when each host moved (m3 and i2 still carry carbon in 2024, r4 into 2026).
+OBSERVED_MOVES = "x1=2025,x1e=2025"
+# The current family of the same class a previous-generation one compares with, and is priced as by predict
+# --physical where AWS's figures carry it at under half its successor's carbon for the same hours
+SUCCESSORS = {"m1": "m5", "m2": "r5", "m3": "m5", "m4": "m5", "c1": "c5", "c3": "c5", "c4": "c5", "r3": "r5",
+              "r4": "r5", "i2": "i3en", "t1": "t3", "t2": "t3", "x1": "x2idn", "x1e": "x2iedn", "i3": "i4i",
+              "d2": "d3", "h1": "d3en"}
+PHYSICAL_RATIO = 0.5  # below this share of its successor's carbon, a previous-generation line is flagged
 # Components that may be reported under "Other" rather than their service's bucket: each also gets a
 # coefficient in the Other bucket (feature "<service>:<component>@Other"), and the fit decides
 CROSS_BUCKET = {"AmazonEC2:ebs": "Other", "AmazonEC2:snapshot": "Other", "AmazonEC2:nat": "Other",
@@ -1490,6 +1533,8 @@ class Settings:
     ec2_unit: str = "usd"        # EC2 instances by list-price dollars ("hours": by normalized instance-hours)
     ec2_split: str = "component"  # EC2 instances by component; "family", "launch" (period) or "age" (at use)
     ec2_era: bool = True          # Xen-era instance families apart from Nitro ones, in each component ("-xen")
+    ec2_migration: bool = True    # families AWS moved to Nitro hardware apart, from the year after their wave ("-pg")
+    moved: str = OBSERVED_MOVES   # moves beyond or instead of the announced waves, "family=year" pairs
     exclude_regions: str = "me-south-1"  # nonfunctional Regions, left out of the fit (comma-separated)
     period_months: int = 0        # EC2 instance coefficients per period of this many months (amortization test)
     grid_prior: bool = True       # Region multipliers pulled towards their grid intensity / price level
@@ -1599,7 +1644,7 @@ def _age_components(spend: pd.DataFrame, cfg: Settings):
         mpart, rest = k % wm, k // wm
         c, f = ccats[rest // wf], (fcats[rest % wf - 1] if rest % wf else "")
         mth = mcats[mpart - 1] if mpart else ""
-        y = launch_year(f) if f and is_instance_component(c) and c != "xen" else None
+        y = launch_year(f) if f and is_instance_component(c) and c not in ("xen", "pg") and not c.endswith("-pg") else None
         label = f"{c}-{age_bracket(int(mth[:4]) - y)}" if y is not None and re.fullmatch(r"\d{4}-\d{2}", mth[:7]) else c
         cand.append(label)
         base[label] = c
@@ -1666,14 +1711,16 @@ def _launch_components(spend: pd.DataFrame, cfg: Settings):
 
 def _family_components(spend: pd.DataFrame, cfg: Settings) -> pd.Categorical:
     """EC2 instance families with enough spend and accounts take the place of their component ("r6i" rather
-    than "compute-r"); the others keep their component. Works on category codes: spend can be millions of rows."""
+    than "compute-r"); the others keep their component. Usage of a family moved to Nitro hardware ("-pg") stays
+    in its part. Works on category codes: spend can be millions of rows."""
     fam = _cat(spend["family"], _text)
     comp = spend["component"]
     ec2 = (spend["service"] == "AmazonEC2").to_numpy()
     fc = fam.cat.codes.to_numpy().astype(np.int64)
     fcats = list(fam.cat.categories)
     usd = spend["spend_usd"].to_numpy(float)
-    on = ec2 & (fc >= 0)
+    moved = np.array([str(x).endswith("-pg") for x in comp.cat.categories], bool)
+    on = ec2 & (fc >= 0) & ~moved[comp.cat.codes.to_numpy()]
     f_usd = np.bincount(fc[on], weights=usd[on], minlength=len(fcats))
     ac = spend["account_id"].cat.codes.to_numpy().astype(np.int64)
     n_acc = int(ac.max()) + 1 if len(ac) else 1
@@ -1689,7 +1736,7 @@ def _family_components(spend: pd.DataFrame, cfg: Settings) -> pd.Categorical:
     labels = []
     for k in uk:
         c, f = ccats[k // width], (fcats[k % width - 1] if k % width else "")
-        labels.append(f if f in own else c)
+        labels.append(f if f in own and not c.endswith("-pg") else c)
     cats = sorted(set(labels))
     pos = {x: i for i, x in enumerate(cats)}
     log.info("EC2 instance families with a coefficient of their own: %d of %d", len(own), sum(1 for f in fcats if f))
@@ -1697,19 +1744,21 @@ def _family_components(spend: pd.DataFrame, cfg: Settings) -> pd.Categorical:
     pair_usd = np.bincount(inv, weights=usd, minlength=len(uk))
     for k, v in zip(uk, pair_usd):
         f = fcats[k % width - 1] if k % width else ""
-        if f in own and v > best.get(f, -1.0):
+        if f in own and not ccats[k // width].endswith("-pg") and v > best.get(f, -1.0):
             group[f], best[f] = ccats[k // width], v
     return pd.Categorical.from_codes(np.array([pos[x] for x in labels], np.int64)[inv], cats), group
 
 
 INSTANCE_COMPONENTS = ("compute", "compute-graviton", "compute-burst", "compute-c", "compute-r", "compute-storage",
                        "accelerated", "highmem")
+OTHER_INSTANCES = "other-instances"  # thin high-memory or accelerated parts, kept out of "other"
 
 
 def is_instance_component(c: str) -> bool:
-    """compute-r, its Xen-era part compute-r-xen, or the Xen-era catch-all xen."""
+    """compute-r, its Xen-era part compute-r-xen, its part moved to Nitro compute-r-pg, or the catch-alls xen, pg."""
     c = str(c)
-    if c in INSTANCE_COMPONENTS or c == "xen" or (c.endswith("-xen") and c[:-4] in INSTANCE_COMPONENTS):
+    if c in INSTANCE_COMPONENTS or c in ("xen", "pg", OTHER_INSTANCES) or (
+            c.endswith(("-xen", "-pg")) and c.rsplit("-", 1)[0] in INSTANCE_COMPONENTS):
         return True
     for _, label in (*LAUNCH_PERIODS, *AGE_BRACKETS):
         if c.endswith(f"-{label}") and is_instance_component(c[: -len(label) - 1]):
@@ -1717,19 +1766,28 @@ def is_instance_component(c: str) -> bool:
     return False
 
 
-def _era_components(spend: pd.DataFrame) -> pd.Categorical:
-    """Instance usage of Xen-era families moves to its component's "-xen" part ("highmem" -> "highmem-xen")."""
-    fam = _cat(spend["family"], _text)
+def _era_components(spend: pd.DataFrame, era: bool = True, years: dict | None = None) -> pd.Categorical:
+    """Instance usage of Xen-era families moves to its component's "-xen" part ("highmem" -> "highmem-xen"), and
+    that of families AWS moved to Nitro hardware, from the year after their wave, to its "-pg" part (t2 hours of
+    2025 -> "compute-burst-pg"; of 2024 -> "compute-burst-xen")."""
+    fam, mon = _cat(spend["family"], _text), _cat(spend["month"], _text)
     comp = spend["component"]
-    fc = fam.cat.codes.to_numpy().astype(np.int64)
-    cc = comp.cat.codes.to_numpy().astype(np.int64)
-    fcats, ccats = list(fam.cat.categories), list(comp.cat.categories)
-    width = len(fcats) + 1
-    uk, inv = np.unique(cc * width + fc + 1, return_inverse=True)
+    fc, cc, mc = (x.cat.codes.to_numpy().astype(np.int64) for x in (fam, comp, mon))
+    fcats, ccats, mcats = list(fam.cat.categories), list(comp.cat.categories), [str(x) for x in mon.cat.categories]
+    width, wm = len(fcats) + 1, len(mcats) + 1
+    uk, inv = np.unique((cc * width + fc + 1) * wm + mc + 1, return_inverse=True)
     labels = []
     for k in uk:
-        c, f = ccats[k // width], (fcats[k % width - 1] if k % width else "")
-        labels.append(f"{c}-xen" if f in XEN_FAMILIES and c in INSTANCE_COMPONENTS else c)
+        mpart, rest = k % wm, k // wm
+        c, f = ccats[rest // width], (fcats[rest % width - 1] if rest % width else "")
+        mth = mcats[mpart - 1] if mpart else ""
+        year = int(mth[:4]) if re.match(r"\d{4}-\d{2}", mth) else None
+        if c in INSTANCE_COMPONENTS and years and migrated(f, year, years):
+            labels.append(f"{c}-pg")
+        elif c in INSTANCE_COMPONENTS and era and f in XEN_FAMILIES:
+            labels.append(f"{c}-xen")
+        else:
+            labels.append(c)
     cats = sorted(set(labels))
     pos = {x: i for i, x in enumerate(cats)}
     return pd.Categorical.from_codes(np.array([pos[x] for x in labels], np.int64)[inv], cats)
@@ -1827,8 +1885,10 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         spend["component"] = pd.Categorical([""] * len(spend))
     spend["component"] = _cat(spend["component"], _text)
     family_group = {}
-    if cfg.ec2_era and cfg.ec2_split != "launch" and cfg.components and "family" in spend:
-        spend["component"] = _era_components(spend)  # a launch-period split already sets the old families apart
+    era = cfg.ec2_era and cfg.ec2_split != "launch"  # a launch-period split already sets the old families apart
+    years = migration_years(cfg)
+    if (era or years) and cfg.components and "family" in spend:
+        spend["component"] = _era_components(spend, era, years)
     if cfg.ec2_split == "launch" and cfg.components and "family" in spend:
         spend["component"], family_group = _launch_components(spend, cfg)
     if cfg.ec2_split == "age" and cfg.components and "family" in spend:
@@ -1863,9 +1923,15 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         sp = pairs[split]
         share = sp["usd"] / sp.groupby("service")["usd"].transform("sum")
         small = split & pairs.index.isin(sp.index[((share < cfg.coverage) | (sp["n"] < cfg.min_accounts))
-                                                  & ~sp["feature"].str.endswith((":other", ":compute", ":xen"))])
-        into = np.where(pairs["component"].str.endswith("-xen"), ":xen",  # Xen-era hardware stays apart
-                        np.where(pairs["component"].str.startswith("compute-"), ":compute", ":other"))
+                                                  & ~sp["feature"].str.endswith((":other", ":compute", ":xen", ":pg",
+                                                                                 f":{OTHER_INSTANCES}"))])
+        # Instance usage never joins "other", which also gets an Other-bucket coefficient (CROSS_BUCKET): a thin
+        # high-memory or accelerated part would bring instance spend into the Other bucket's fit
+        instance = pairs["component"].map(is_instance_component).to_numpy(bool)
+        into = np.where(pairs["component"].str.contains(r"-xen(?:-|$)"), ":xen",  # Xen-era hardware stays apart
+                        np.where(pairs["component"].str.contains(r"-pg(?:-|$)"), ":pg",  # and so do moved families
+                                 np.where(pairs["component"].str.startswith("compute-"), ":compute",
+                                          np.where(instance, f":{OTHER_INSTANCES}", ":other"))))
         pairs.loc[small, "feature"] = pairs.loc[small, "service"] + into[small.to_numpy()]
         for svc, grp in pairs[split].groupby("service"):
             sh = grp.groupby("feature")["usd"].sum()
@@ -1964,19 +2030,26 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         fidx = {f: i for i, f in enumerate(names)}
 
     # Amortization test: EC2 instance features get one coefficient per period ("AmazonEC2:highmem-xen#2024H1")
+    # A period with too few accounts or too little spend for the feature stays in its leftover coefficient
     if cfg.period_months > 0:
         plab = np.array([period_label(str(x), cfg.period_months) for x in m_cat.categories], object)
+        lab_row = plab[m_row]
+        on_ec2 = b_row == BUCKETS.index("EC2")
+        period_usd = {lab: float(usd[on_ec2 & (lab_row == lab)].sum()) for lab in set(plab)}
         for i, f in enumerate(list(names)):
             part = f.split(":", 1)[1] if f.startswith("AmazonEC2:") and "@" not in f else ""
             if not part or not (is_instance_component(part) or part in family_group):
                 continue
             rows = np.flatnonzero(f_row == i)
-            labels = plab[m_row[rows]]
+            labels = lab_row[rows]
             for lab in sorted(set(labels)):
+                sel = rows[labels == lab]
+                if np.unique(a_row[sel]).size < cfg.min_accounts or usd[sel].sum() < cfg.coverage * period_usd[lab]:
+                    continue
                 name = f"{f}#{lab}"
                 fidx[name] = len(names)
                 names.append(name)
-                f_row[rows[labels == lab]] = fidx[name]
+                f_row[sel] = fidx[name]
         used = np.unique(f_row)
         remap = np.full(len(names), -1, np.int32)
         remap[used] = np.arange(len(used))
@@ -2780,15 +2853,18 @@ def print_summary(ds: Dataset, validation: dict, cfg: Settings):
 
 DIAGNOSE_SPECS = [  # label, settings that differ from the defaults
     ("whole services", {"components": False, "cross_bucket": False}),
-    ("components, one multiplier set", {"alpha_buckets": "all", "split_alpha": False, "ec2_era": False}),
-    ("components, Other's own multipliers", {"ec2_era": False}),
-    ("same, Xen-era instances apart", {}),
+    ("components, one multiplier set", {"alpha_buckets": "all", "split_alpha": False, "ec2_era": False,
+                                        "ec2_migration": False}),
+    ("components, Other's own multipliers", {"ec2_era": False, "ec2_migration": False}),
+    ("same, Xen-era instances apart", {"ec2_migration": False}),
+    ("same, Xen apart, migration dated", {}),
     ("same, by launch period", {"ec2_split": "launch"}),
     ("same, Xen apart, by family age", {"ec2_split": "age"}),
 ]
 DIAGNOSE_KEYS = ("components", "cross_bucket", "alpha_buckets", "other_level", "split_alpha", "ec2_unit", "ec2_split",
-                 "ec2_era", "family_spread")
-PREPARE_KEYS = ("components", "cross_bucket", "other_level", "split_alpha", "ec2_unit", "ec2_split", "ec2_era")
+                 "ec2_era", "ec2_migration", "moved", "family_spread")
+PREPARE_KEYS = ("components", "cross_bucket", "other_level", "split_alpha", "ec2_unit", "ec2_split", "ec2_era",
+                "ec2_migration", "moved")
 DIAGNOSE_POWERS = (1.0, 0.5, 0.0)
 
 
@@ -2860,8 +2936,13 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=None
         inst_usd = float(fam[fam.index != ""].sum())
         xen = fam[fam.index.isin(XEN_FAMILIES)].sort_values(ascending=False)
         if inst_usd > 0:
-            say(f"   EC2 instance spend on Xen-era families (not on the Nitro System): {pct(xen.sum() / inst_usd).strip()}"
+            moved = [f for f in xen.index if f in migration_years(cfg)]
+            say(f"   EC2 instance spend on previous-generation families (built for Xen-era hardware): "
+                f"{pct(xen.sum() / inst_usd).strip()}"
                 + (": " + ", ".join(f"{f} {pct(v / inst_usd).strip()}" for f, v in xen.head(10).items()) if len(xen) else ""))
+            if moved:
+                say(f"   of which moved to Nitro hardware, in AWS's 2022-2024 waves or as observed ({', '.join(moved[:10])}): "
+                    f"{pct(xen[moved].sum() / inst_usd).strip()}, fitted apart from the year after their wave (-pg)")
 
     # 2. The same data fitted several ways
     say("\n2. Fit options (in-sample WAPE of account totals; EC2 out and holdout: on held-out accounts, holdout = Other)")
@@ -2892,7 +2973,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=None
             say(f"   {label:<36} skipped: spend.csv has no instance families (rerun pull with --skip-carbon)")
             continue
         if not (spec["components"] and has_family):
-            spec["ec2_era"] = False  # nothing to split: no components, or no families to tell Xen from Nitro
+            spec["ec2_era"] = spec["ec2_migration"] = False  # nothing to split: no components, or no families
         effective = tuple(spec[k] for k in DIAGNOSE_KEYS)
         if effective in done:
             say(f"   {label:<36} same as '{done[effective]}' here: spend.csv has no instance families")
@@ -2998,6 +3079,10 @@ def _fit_flags(c: Settings) -> list:
         out.append("--split-alpha" if c.split_alpha else "--shared-alpha")
     if c.ec2_era != d.ec2_era:
         out.append("--ec2-era" if c.ec2_era else "--no-ec2-era")
+    if getattr(c, "ec2_migration", d.ec2_migration) != d.ec2_migration:
+        out.append("--ec2-migration" if c.ec2_migration else "--no-ec2-migration")
+    if getattr(c, "moved", d.moved) != d.moved:
+        out.append(f"--moved {c.moved or 'none'}")
     if c.ec2_split != "component" and c.family_spread != d.family_spread:
         out.append(f"--family-spread {c.family_spread:g}")
     return out
@@ -3117,9 +3202,15 @@ def amortization(data_dir: Path, cfg: Settings) -> str:
     lines = [f"Amortization test: EC2 instance coefficients per period, kg per list-price $ at alpha = 1, "
              f"{ds.months[0]} to {ds.months[-1]}, {ds.info['accounts']} accounts"
              + (f"; brackets: last period / first, 5 to 95% over {c.bootstrap} bootstrap draws" if draws else ""),
-             "Amortization predicts: for families AWS no longer deploys, scope 1+3 falls while scope 2 stays flat."]
+             "Amortization predicts: for families AWS no longer deploys, scope 1+3 falls while scope 2 stays flat.",
+             ("Families AWS moved to Nitro hardware (its 2022-2024 waves, and --moved) have '-pg' rows from the year after "
+              "their move: what they carry there reflects the move, not a write-off (--no-ec2-migration keeps them in '-xen')."
+              if c.ec2_migration else
+              "Families AWS moved to Nitro hardware in its 2022-2024 waves stay in their '-xen' rows: a fall in both "
+              "scopes after their wave reflects the move, not a write-off.")]
     say = lines.append
-    say(f"   {'feature':<34}{'scope':<7}" + "".join(f"{p:>9}" for p in periods) + f"{'last/first':>22}")
+    width = max([34] + [len(b) + 2 for b in bases])
+    say(f"   {'feature':<{width}}{'scope':<7}" + "".join(f"{p:>9}" for p in periods) + f"{'last/first':>22}")
     groups = [g for g in ("scope2_lbm", "scope1_3_lbm") if g in fits]
     for b in bases:
         cols = [ds.features.index(f"{b}#{p}") if f"{b}#{p}" in ds.features else None for p in periods]
@@ -3139,7 +3230,9 @@ def amortization(data_dir: Path, cfg: Settings) -> str:
                     lo, hi = np.nanpercentile(r, [5, 95])
                     band = f" [{lo:.2f}-{hi:.2f}]"
             label = "2" if g == "scope2_lbm" else "1+3"
-            say(f"   {b if g == groups[0] else '':<34}{label:<7}{vals}{ratio:9.2f}{band:>13}")
+            say(f"   {b if g == groups[0] else '':<{width}}{label:<7}{vals}{ratio:9.2f}{band:>13}")
+    say(f"Blank: periods with fewer than {c.min_accounts} accounts or under {c.coverage:.1%} of the period's EC2 spend "
+        "for that feature, fitted with its other thin periods and not shown.")
     return "\n".join(lines)
 
 
@@ -3388,12 +3481,14 @@ def read_project(path: Path, model: dict) -> pd.DataFrame:
     return calculator_project(path, model)
 
 
-def instance_line(model: dict, region: str, instance: str, hours: float, year: int | None = None) -> tuple:
+def instance_line(model: dict, region: str, instance: str, hours: float, year: int | None = None,
+                  quiet: bool = False) -> tuple:
     """An EC2 line given as an instance type and hours a month: ([(feature, share)], list-price dollars).
 
     The hours are normalized (an xlarge hour counts 8) and valued at the model's list price per normalized
     hour of the instance's family or component, in that Region: the same valuation as in the fit. A family or
-    component the model has no hours for takes your instances' mix, hour for hour.
+    component the model has no hours for takes your instances' mix, hour for hour. A family AWS moved to Nitro
+    hardware takes its component's "-pg" part from the year after its wave, or the model's other moved parts.
     """
     mt = re.fullmatch(r"(?P<family>[a-z0-9-]+)\.(?P<size>[a-z0-9-]+)", instance)
     factor = size_factor(mt["size"]) if mt else None
@@ -3409,7 +3504,11 @@ def instance_line(model: dict, region: str, instance: str, hours: float, year: i
     price = lambda f: known[f].get(region) or known[f]["all"] * index
     comp = component_of("AmazonEC2", f"BoxUsage:{instance}")
     cf = model.get("component_feature", {})
-    if mt["family"] in XEN_FAMILIES and f"AmazonEC2:{comp}-xen" in cf:
+    moved = migrated(mt["family"], year or date.today().year, migration_years(model.get("settings", {})))
+    pool = [f for f in known if f in model["features"] and re.search(r":(?:pg|[a-z-]+-pg)$", f)] if moved else []
+    if moved and f"AmazonEC2:{comp}-pg" in cf:
+        comp, pool = f"{comp}-pg", []
+    elif mt["family"] in XEN_FAMILIES and f"AmazonEC2:{comp}-xen" in cf and not pool:
         comp = f"{comp}-xen"
     period = launch_period(mt["family"])
     if period and f"AmazonEC2:{comp}-{period}" in cf:
@@ -3420,22 +3519,40 @@ def instance_line(model: dict, region: str, instance: str, hours: float, year: i
         want = [label for _, label in AGE_BRACKETS].index(age_bracket((year or date.today().year) - y))
         comp = f"{comp}-" + min(have, key=lambda lb: (abs([x for _, x in AGE_BRACKETS].index(lb) - want),
                                                      -[x for _, x in AGE_BRACKETS].index(lb)))
-    feature = cf.get(f"AmazonEC2:{mt['family']}") or cf.get(f"AmazonEC2:{comp}", f"AmazonEC2:{comp}")
+    feature = (None if moved else cf.get(f"AmazonEC2:{mt['family']}")) or cf.get(f"AmazonEC2:{comp}", f"AmazonEC2:{comp}")
     nh = hours * factor
-    if feature in known and feature in model["features"]:
+    if feature in known and feature in model["features"] and not pool:
         return [(feature, 1.0)], nh * price(feature)
     spend = model.get("feature_spend", {})
-    share = {f: spend.get(f, 0.0) / known[f]["all"] for f in known if f in model["features"] and known[f]["all"] > 0}
+    share = {f: spend.get(f, 0.0) / known[f]["all"] for f in (pool or known)
+             if f in model["features"] and known[f]["all"] > 0}
     total = sum(share.values())
     usd = {f: nh * h / total * price(f) for f, h in share.items()}
-    log.warning("Instance '%s': no instance-hours of its own for %s; using your instances' mix, hour for hour",
-                instance, feature)
+    if quiet:
+        pass
+    elif pool:
+        log.warning("Instance '%s': no '-pg' part of its own; using your other families moved to Nitro hardware "
+                    "(%s), hour for hour", instance, ", ".join(sorted(share)))
+    else:
+        log.warning("Instance '%s': no instance-hours of its own for %s; using your instances' mix, hour for hour",
+                    instance, feature)
     return [(f, v / sum(usd.values())) for f, v in usd.items()], sum(usd.values())
 
 
-def predict_project(model: dict, project: pd.DataFrame, year: int | None = None) -> pd.DataFrame:
+def line_kg(model: dict, parts, usd: float) -> float:
+    """kgCO2e of an instance line's features at multiplier 1, both scope groups: to compare two lines in one Region."""
+    feats = {f: i for i, f in enumerate(model["features"])}
+    return float(usd * sum(share * p["beta"][feats[f]] for p in model["groups"].values()
+                           for base, share in parts for f in feats if feature_base(f) == base))
+
+
+def predict_project(model: dict, project: pd.DataFrame, year: int | None = None, physical: bool = False) -> pd.DataFrame:
     """project columns: region, service (AWS product code), monthly_spend_usd (list price). An EC2 line can give
-    instance (m7i.xlarge) and monthly_hours instead of service and spend."""
+    instance (m7i.xlarge) and monthly_hours instead of service and spend.
+
+    A previous-generation instance that AWS's figures, as fitted, carry at under half its current successor's
+    carbon for the same hours (t2 after its move to Nitro hardware) gets a warning; with physical, it is priced as
+    that successor instead (t2.micro as t3.micro), as the power its hours still draw would be."""
     feats = {f: i for i, f in enumerate(model["features"])}
     regs = {r: i for i, r in enumerate(model["regions"])}
     low_conf = set(model.get("low_confidence_features", []))
@@ -3458,9 +3575,34 @@ def predict_project(model: dict, project: pd.DataFrame, year: int | None = None)
             raise SystemExit(f"Region {region} is flagged nonfunctional in this model (--exclude-regions): no estimate")
         instance = _text(line.get("instance")).strip()
         given = None  # an instance line's features, decided by instance_line
+        priced_as = ""
         if instance:
             hours = float(line.get("monthly_hours", float("nan")))
+            fam, _, size = instance.partition(".")
             given, spend = instance_line(model, region, instance, hours, year)
+            ratio = None
+            if fam in XEN_FAMILIES and fam in SUCCESSORS and size:  # compared with its successor, same hours
+                alt = f"{SUCCESSORS[fam]}.{size}"
+                try:
+                    alt_given, alt_spend = instance_line(model, region, alt, hours, year, quiet=True)
+                except SystemExit:
+                    alt_given = None
+                k_alt = line_kg(model, alt_given, alt_spend) if alt_given else 0.0
+                ratio = line_kg(model, given, spend) / k_alt if k_alt > 0 else None
+            if ratio is not None and ratio < PHYSICAL_RATIO:
+                years = migration_years(model.get("settings", {}))
+                why = (f"{fam} moved to Nitro hardware in AWS's {years[fam]} migration wave"
+                       if fam in MIGRATION_YEARS and years.get(fam) == MIGRATION_YEARS[fam] else
+                       f"{fam} counted as moved to Nitro hardware from {years[fam] + 1}" if fam in years else
+                       f"{fam} runs on old hardware")
+                if physical:
+                    priced_as = alt
+                    given, spend = alt_given, alt_spend
+                    warn(f"--physical: '{instance}' priced as {alt}: AWS's figures carry it at {ratio:.0%} of {alt}'s "
+                         f"carbon for the same hours ({why})")
+                else:
+                    warn(f"'{instance}': AWS's figures carry it at {ratio:.0%} of {alt}'s carbon for the same hours "
+                         f"({why}), an allocation effect: its hours still draw power. --physical prices it as {alt}")
             service = given[0][0] if len(given) == 1 else "AmazonEC2 (your instances' mix)"
         else:
             spend = float(line["monthly_spend_usd"])
@@ -3469,6 +3611,8 @@ def predict_project(model: dict, project: pd.DataFrame, year: int | None = None)
             row["item"] = _text(line.get("item")).strip()
         if instance:
             row["instance"], row["monthly_hours"] = instance, hours
+        if priced_as:
+            row["priced_as"] = priced_as
         pooled_names = sorted(set().union(*(gp.get("prior_only_services", {}) for gp in model["groups"].values())))
         regional = {f.split("/", 1)[1]: f for f in [*feats, *pooled_names] if "/" in f and f.split("/", 1)[0] == service}
         named = {r: f for r, f in regional.items() if r != REGIONAL_OTHER}
@@ -4130,6 +4274,15 @@ def main(argv=None):
                         help="fit Xen-era instance families (x1, x1e, m4, t2, c4, r4...) apart from Nitro ones (default)")
         sp.add_argument("--no-ec2-era", dest="ec2_era", action="store_false",
                         help="Xen-era and Nitro instance families together in each component")
+        sp.add_argument("--ec2-migration", dest="ec2_migration", action="store_true", default=d.ec2_migration,
+                        help="fit families AWS moved to Nitro hardware (2022-2024 waves: m1-m4, c1, c3, c4, r3, r4, "
+                             "i2, t1, t2) apart from the year after their wave (default)")
+        sp.add_argument("--no-ec2-migration", dest="ec2_migration", action="store_false",
+                        help="keep moved families with their original hardware, whatever the date")
+        sp.add_argument("--moved", default=d.moved,
+                        help="migration years beyond or instead of the announced waves, family=year comma-separated; "
+                             "a year of 0 removes a family, 'none' adds nothing (default x1=2025,x1e=2025: in no "
+                             "announced wave, but fading to zero through 2025 on the real estate)")
         sp.add_argument("--family-spread", type=float, default=d.family_spread,
                         help="with --ec2-split family: how far families may sit from their component's average, "
                              "as a share of it (default 0.5; 0 = fitted freely)")
@@ -4172,6 +4325,10 @@ def main(argv=None):
                          "or an AWS Pricing Calculator CSV export")
     pr.add_argument("--out", type=Path, help="write the estimate to this CSV")
     pr.add_argument("--year", type=int, help="year the project runs, for a model fitted by family age (default: this year)")
+    pr.add_argument("--physical", action="store_true",
+                    help="price a previous-generation instance (t2, m4, x1...) as its current successor (t3, m5, "
+                         "x2idn) where the model carries it at under half its successor's carbon for the same hours, "
+                         "as after AWS moved it to Nitro hardware")
 
     pe = sub.add_parser("export", help="write the shareable contribution file")
     pe.add_argument("--model", default="model/model.json", type=Path)
@@ -4251,7 +4408,7 @@ def main(argv=None):
 
     elif args.cmd == "predict":
         model = json.loads(args.model.read_text())
-        est = predict_project(model, read_project(args.project, model), args.year)
+        est = predict_project(model, read_project(args.project, model), args.year, physical=args.physical)
         pd.set_option("display.width", 200)
         print(est.round(2).to_string(index=False))
         total = est.iloc[-1]

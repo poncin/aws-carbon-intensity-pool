@@ -173,12 +173,13 @@ def test_baseline_ignores_the_cross_bucket_copies(data):
     assert np.allclose(ds.row_spend[other], ds.X[other][:, own].sum(axis=1))
 
 
-def test_small_components_join_other(data):
+def test_small_components_join_a_catch_all(data):
     carbon, spend = data
     extra = spend[spend["component"] == "compute"].head(3)
     ds = m.prepare(carbon, pd.concat([spend, extra.assign(component="highmem"), extra.assign(component="compute-c")]),
                    m.Settings(bootstrap=0))
-    assert "AmazonEC2:highmem" not in ds.features and "AmazonEC2:other" in ds.features  # a few rows: merged
+    assert "AmazonEC2:highmem" not in ds.features and "AmazonEC2:other-instances" in ds.features  # a few rows
+    assert "AmazonEC2:other" not in ds.features and "AmazonEC2:other@Other" not in ds.features  # not in Other's fit
     assert "AmazonEC2:compute-c" not in ds.features and ds.service_mix["AmazonEC2"]["AmazonEC2:compute"] > 0.5
 
 
@@ -222,7 +223,7 @@ def test_diagnose_compares_the_options(data):
             assert f"{label:<36} skipped: spend.csv has no normalized hours" in report
         elif ov.get("ec2_split") in ("family", "launch", "age"):
             assert f"{label:<36} skipped: spend.csv has no instance families" in report
-        elif label == "same, Xen-era instances apart":  # no families: the same as the row before
+        elif label in ("same, Xen-era instances apart", "same, Xen apart, migration dated"):  # no families
             assert f"{label:<36} same as" in report
         else:
             assert report.count(label) >= 3

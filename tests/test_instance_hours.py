@@ -242,13 +242,14 @@ def test_check_shows_ec2_usage_types_of_chosen_accounts_offline(tmp_path, capsys
 
 
 def xen_data(n_months=3):
-    """High-memory hosts: x1 on Xen-era hardware carries a third of x2idn's carbon per dollar."""
+    """High-memory hosts: x1 on Xen-era hardware carries a third of x2idn's carbon per dollar (in 2025: counted as
+    moved to Nitro hardware from 2026, as observed)."""
     rng = np.random.default_rng(11)
     spend, carbon = [], []
     for a in range(120):
         acct, old = f"{a:012d}", rng.random() < 0.4
         fam, kg_usd = ("x1", 0.02) if old else ("x2idn", 0.06)
-        for mth in [str(p) for p in pd.period_range("2026-01", periods=n_months, freq="M")]:
+        for mth in [str(p) for p in pd.period_range("2025-01", periods=n_months, freq="M")]:
             x, r = 20000 * rng.lognormal(0, 0.5), 5000 * rng.lognormal(0, 0.5)
             spend += [(mth, acct, "eu-west-1", "AmazonEC2", "highmem", fam, x),
                       (mth, acct, "eu-west-1", "AmazonEC2", "compute-r", "r6i", r),
@@ -351,10 +352,12 @@ def test_amortization_shows_scope_1_3_falling_on_old_hardware_only(tmp_path):
     logging.disable(logging.NOTSET)
     table = {}
     current = None
-    for line in report.splitlines()[3:]:
-        name = line[3:37].strip()
-        current = name or current
-        table[(current, line[37:44].strip())] = float(line[44 + 9 * 4:44 + 9 * 4 + 9])  # last/first ratio
+    rows = report.split("last/first\n", 1)[1].split("\nBlank:", 1)[0].splitlines()
+    for line in rows:
+        tokens = line.split()
+        if line[3] != " ":
+            current, tokens = tokens[0], tokens[1:]
+        table[(current, tokens[0])] = float(tokens[-2] if tokens[-1].startswith("[") else tokens[-1])  # last/first
     assert table[("AmazonEC2:highmem-xen", "1+3")] < 0.1 and table[("AmazonEC2:highmem-xen", "2")] == pytest.approx(1, abs=0.1)
     assert table[("AmazonEC2:highmem", "1+3")] == pytest.approx(1, abs=0.1)
     assert table[("AmazonEC2:highmem", "2")] == pytest.approx(1, abs=0.1)
