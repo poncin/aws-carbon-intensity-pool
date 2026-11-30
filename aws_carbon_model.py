@@ -10,10 +10,11 @@ service (beta, kgCO2e per list-price USD) and a multiplier per Region (alpha):
         = alpha[region] * sum_{s in bucket} beta[s] * list_spend[account, region, month, s]
 
 The target comes from the AWS Sustainability API, which reports EC2, S3 and CloudFront
-separately and every other service as "Other". Spend is always at public list price: either
-Cost Explorer usage quantities priced with the AWS Price List API (default, APIs only), or
-a FOCUS export's ListCost. Two scope groups are fitted separately: Scope 2 location-based,
-and Scope 1 + Scope 3 location-based.
+separately and every other service as "Other". Spend is always at public list price: usage
+quantities by usage type, priced with the AWS Price List API, from Cost Explorer (the default,
+tested on a real estate) or from a FOCUS table in Databricks or Athena (experimental: never
+run on a real export). Two scope groups are fitted separately: Scope 2 location-based, and
+Scope 1 + Scope 3 location-based.
 
 Companies can share their coefficients (never their spend) as a contribution file. The
 files are pooled with a random-effects model on the log scale, and the pooled values are
@@ -39,7 +40,8 @@ Examples
   python aws_carbon_model.py predict --model model/model.json --project examples/project.csv
 
 Requirements: Python 3.9+, numpy, pandas, scipy. `pull` also needs a recent boto3, and
-databricks-sql-connector when it queries FOCUS in Databricks from outside a notebook.
+databricks-sql-connector when it queries FOCUS in Databricks from outside a notebook
+(experimental).
 Run `pull` from the AWS Organizations management (payer) account.
 """
 from __future__ import annotations
@@ -65,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.6"
+SCRIPT_VERSION = "0.3.7"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -90,20 +92,29 @@ EMISSION_TYPES = {
 }
 CARBON_COLS = list(EMISSION_TYPES.values())
 
-# FOCUS column names (AWS Data Exports "FOCUS 1.2 with AWS columns"). Adjust if your table differs.
+# FOCUS column names (AWS Data Exports, "FOCUS 1.0 with AWS columns" or "FOCUS 1.2 with AWS columns"). Adjust if your
+# table differs. EXPERIMENTAL: the FOCUS source follows the FOCUS specification and AWS's column reference but has not
+# run on a real export; compare its totals with Cost Explorer (check) before fitting on it.
 FOCUS_COLUMNS = {
     "period": "ChargePeriodStart",
     "account": "SubAccountId",
     "region": "RegionId",
-    "service": "x_ServiceCode",  # AWS product code, e.g. AmazonEC2
-    "service_fallback": "ServiceName",
-    "list_cost": "ListCost",  # public list price
+    "service": "x_ServiceCode",  # AWS product code, e.g. AmazonEC2: the Price List service code
+    "service_name": "ServiceName",
+    "usage_type": "x_UsageType",  # in FOCUS 1.0 with AWS columns; AWS's FOCUS 1.2 export documents no such column
+    "quantity": "PricingQuantity",  # in the Price List's unit, as Cost Explorer's UsageQuantity
+    "list_cost": "ListCost",  # public on-demand price times PricingQuantity
+    "list_unit_price": "ListUnitPrice",  # null where AWS publishes no list price
     "billed_cost": "BilledCost",
     "provider": "ProviderName",
+    "publisher": "PublisherName",  # the seller of an AWS Marketplace product
+    "invoice_issuer": "InvoiceIssuerName",
     "category": "ChargeCategory",
     "charge_class": "ChargeClass",
 }
 FOCUS_PROVIDERS = ("AWS", "AMAZON WEB SERVICES")  # compared upper-case
+FOCUS_AWS_PREFIXES = ("AWS", "AMAZON")  # publisher or invoice issuer names of AWS itself, compared upper-case
+FOCUS_TOTALS_FILE = "focus_totals.csv"  # billed and list cost by month and service, for check
 LIST_SHARE_MIN = 0.95  # share of spend at public list price needed to export a model
 
 # Usage components of EC2 and S3, matched on the usage type in this order (the last rule catches the rest).
@@ -969,6 +980,59 @@ def _run_all(func, items, workers: int, label: str):
                 log.info("%s: %d/%d done", label, i, len(items))
 
 
+SPEND_COLUMNS = ["month", "account_id", "region", "service", "component", "family", "bucket", "spend_usd", "price_basis",
+                 "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
+SPEND_SUMS = ["spend_usd", "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
+
+
+def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tuple:
+    """One service's usage rows -> its spend.csv rows, and figures for the pull's log. Shared by the Cost Explorer
+    and FOCUS sources, so both value usage alike.
+
+    part: month, account_id, region, usage_type (categorical), quantity, billed_usd. Each row is valued at the
+    public price of its usage type (prices[(svc, usage type)], the lowest over operating systems and engines),
+    else at list_usd where given and not NaN (FOCUS ListCost), else at its billed cost. Instance usage of EC2 is
+    also counted in normalized instance-hours. Rows are summed by month, account, Region, component and family.
+    """
+    uts, codes = part["usage_type"].cat.categories, part["usage_type"].cat.codes.to_numpy()
+    unit = np.array([np.nan if prices.get((svc, u)) is None else prices[(svc, u)] for u in uts], float)[codes]
+    qty, billed = part["quantity"].to_numpy(float), part["billed_usd"].to_numpy(float)
+    priced = ~np.isnan(unit) & (qty > 0)
+    spend = np.where(priced, qty * np.nan_to_num(unit), billed)
+    listed = priced.copy()
+    own_unit = {}
+    if list_usd is not None:
+        lst = np.asarray(list_usd, float)
+        alt = ~priced & ~np.isnan(lst)
+        spend, listed = np.where(alt, lst, spend), priced | alt
+        ok = alt & (qty > 0)  # the usage type's own list price per unit, for bare-metal sizes below
+        if ok.any():
+            per = pd.DataFrame({"c": codes[ok], "u": lst[ok], "q": qty[ok]}).groupby("c")[["u", "q"]].sum()
+            own_unit = {uts[c]: r.u / r.q for c, r in per.iterrows() if r.q > 0}
+    part = part.assign(spend_usd=spend, price_basis=pd.Categorical(np.where(listed, "list", "billed")),
+                       billed_without_list_usd=np.where(listed, 0.0, billed))
+    hours = np.zeros(len(part))
+    if svc == "AmazonEC2":  # instance usage also in normalized instance-hours, and the list price of those
+        fac = normalized_hour_factors(list(uts), lambda u: prices.get((svc, u)) or own_unit.get(u))[codes]
+        hours = np.where(listed & (qty > 0) & ~np.isnan(fac), qty * np.nan_to_num(fac), 0.0)
+    part["normalized_hours"] = hours
+    part["normalized_hours_usd"] = np.where(hours > 0, part["spend_usd"].to_numpy(), 0.0)
+    info = {"total": float(np.clip(spend, 0, None).sum()), "listed": float(spend[listed].sum()),
+            "billed": float(np.clip(billed, 0, None).sum()), "gaps": None}
+    if (~listed).any():
+        info["gaps"] = part[~listed].groupby("usage_type", as_index=False, observed=True)[
+            ["billed_usd", "quantity"]].sum().assign(service=svc)
+    part["component"] = _take([component_of(svc, u) if u else "" for u in uts], codes)
+    part["family"] = _take([instance_family(u) if svc == "AmazonEC2" else "" for u in uts], codes)
+    rc = part["region"].cat if isinstance(part["region"].dtype, pd.CategoricalDtype) else part["region"].astype("category").cat
+    part["region"] = _take([norm_region(r) for r in rc.categories], rc.codes.to_numpy())
+    agg = part.groupby(["month", "account_id", "region", "component", "family", "price_basis"], as_index=False,
+                       observed=True)[SPEND_SUMS].sum()
+    agg["account_id"] = agg["account_id"].astype(str).str.zfill(12)
+    agg["service"], agg["bucket"] = svc, bucket_of(svc)
+    return agg[SPEND_COLUMNS], info
+
+
 def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
                   checkpoint_dir: Path | None = None, workers: int = 4, fresh: bool = False,
                   unpriced_path: Path | None = None, spend_path: Path | None = None,
@@ -1110,9 +1174,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             wanted.setdefault(code_of[name], set()).update(_unit_usage_types(ck.dir / "services" / _slug(name)))
     prices = public_prices(session, wanted, candidates, cache_path)
 
-    sums = ["spend_usd", "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
-    out_cols = ["month", "account_id", "region", "service", "component", "family", "bucket", "spend_usd", "price_basis",
-                "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
+    sums, out_cols = SPEND_SUMS, SPEND_COLUMNS
     tmp_path = spend_path.with_name(spend_path.name + ".part") if spend_path else None
     gz = "gzip" if spend_path and spend_path.name.endswith(".gz") else None
     if tmp_path:
@@ -1128,34 +1190,11 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
         if part.empty:
             continue
         svc = code_of[name] or name
-        uts, codes = part["usage_type"].cat.categories, part["usage_type"].cat.codes.to_numpy()
-        unit = np.array([np.nan if prices.get((svc, u)) is None else prices[(svc, u)] for u in uts], float)[codes]
-        qty, billed = part["quantity"].to_numpy(float), part["billed_usd"].to_numpy(float)
-        priced = ~np.isnan(unit) & (qty > 0)
-        part["spend_usd"] = np.where(priced, qty * np.nan_to_num(unit), billed)
-        part["price_basis"] = pd.Categorical(np.where(priced, "list", "billed"))
-        part["billed_without_list_usd"] = np.where(priced, 0.0, billed)
-        hours = np.zeros(len(part))
-        if svc == "AmazonEC2":  # instance usage also in normalized instance-hours, and the list price of those
-            fac = normalized_hour_factors(list(uts), lambda u: prices.get((svc, u)))[codes]
-            hours = np.where(priced & ~np.isnan(fac), qty * np.nan_to_num(fac), 0.0)
-        part["normalized_hours"] = hours
-        part["normalized_hours_usd"] = np.where(hours > 0, part["spend_usd"].to_numpy(), 0.0)
-        total += float(part["spend_usd"].clip(lower=0).sum())
-        listed += float(part["spend_usd"].to_numpy()[priced].sum())
-        billed_total += float(np.clip(billed, 0, None).sum())
-        if (~priced).any():
-            gap_parts.append(part[~priced].groupby("usage_type", as_index=False, observed=True)[
-                ["billed_usd", "quantity"]].sum().assign(service=svc))
-        part["component"] = _take([component_of(svc, u) for u in uts], codes)
-        part["family"] = _take([instance_family(u) if svc == "AmazonEC2" else "" for u in uts], codes)
-        rc = part["region"].cat
-        part["region"] = _take([norm_region(r) for r in rc.categories], rc.codes.to_numpy())
-        agg = part.groupby(["month", "account_id", "region", "component", "family", "price_basis"], as_index=False,
-                           observed=True)[sums].sum()
+        agg, info = value_usage(part, svc, prices)
         del part
-        agg["account_id"] = agg["account_id"].astype(str).str.zfill(12)
-        agg["service"], agg["bucket"] = svc, bucket_of(svc)
+        total, listed, billed_total = total + info["total"], listed + info["listed"], billed_total + info["billed"]
+        if info["gaps"] is not None:
+            gap_parts.append(info["gaps"])
         if svc in SERVICE_COMPONENTS:
             for c, v in agg.groupby("component", observed=True)["spend_usd"].sum().items():
                 mixes.setdefault(svc, {})[c] = mixes.get(svc, {}).get(c, 0.0) + float(v)
@@ -1250,19 +1289,74 @@ def _ce_totals(ce, tp: dict, flt, key: str) -> pd.DataFrame:
             return pd.DataFrame(rows, columns=["month", key.lower(), "usd"])
 
 
-def check_pull(session, data_dir: Path, accounts=()) -> str:
-    """Compare the saved Cost Explorer pages with Cost Explorer's totals, list usage billed by other entities
-    (AWS Marketplace) and, for chosen accounts, their carbon next to everything they are billed for."""
+def _focus_against_ce(totals: pd.DataFrame, aws: pd.DataFrame, names: dict | None, say, k) -> None:
+    """Section 1 of check for a FOCUS pull: its AWS-billed cost against Cost Explorer's, by month and service."""
+    mine = totals[(totals["marketplace"] == 0) & ~totals["service"].str.contains(NO_CARBON_SERVICE_RE)]
+    by_month = pd.DataFrame({"cost_explorer": aws.groupby("month")["usd"].sum(),
+                             "focus": mine.groupby("month")["billed_usd"].sum()}).fillna(0.0)
+    say("1. Usage billed by AWS, Cost Explorer against the FOCUS pull (BilledCost; support plans left out)")
+    say(f"   {'month':<9}{'Cost Explorer':>16}{'FOCUS':>16}{'difference':>13}{'':>8}")
+    for mth, r in by_month.iterrows():
+        rel = (r["focus"] - r["cost_explorer"]) / r["cost_explorer"] if r["cost_explorer"] else float("nan")
+        say(f"   {mth:<9}{k(r['cost_explorer']):>16}{k(r['focus']):>16}{k(r['focus'] - r['cost_explorer']):>13}{rel:>8.1%}")
+    ce_total, fo_total = by_month["cost_explorer"].sum(), by_month["focus"].sum()
+    say(f"   {'total':<9}{k(ce_total):>16}{k(fo_total):>16}{k(fo_total - ce_total):>13}"
+        + (f"{(fo_total - ce_total) / ce_total:>8.1%}" if ce_total else ""))
+    if names is None:
+        return
+    code = {n: (service_candidates(n, names)[0] or n) for n in aws["service"].unique()}
+    ce_by = aws.assign(service=aws["service"].map(code)).groupby("service")["usd"].sum()
+    fo_by = mine.groupby("service")["billed_usd"].sum()
+    both = sorted(set(ce_by.index) | set(fo_by.index))
+    diff = fo_by.reindex(both).fillna(0) - ce_by.reindex(both).fillna(0)
+    off = diff[diff.abs() > max(1.0, 0.001 * ce_total)].sort_values(key=abs, ascending=False)
+    say("   Service codes that differ by more than 0.1% of the total (FOCUS minus Cost Explorer): "
+        + (", ".join(f"{n} {k(v)}" for n, v in off.head(12).items()) or "none"))
+
+
+def check_pull(session, data_dir: Path, accounts=(), service_codes_cache: Path | None = None) -> str:
+    """Compare the saved pull with Cost Explorer's totals (a Cost Explorer pull's pages, or a FOCUS pull's billed
+    cost), list usage billed by other entities (AWS Marketplace) and, for chosen accounts, their carbon next to
+    everything they are billed for."""
     ck_dir = data_dir / "checkpoint"
+    focus = not (ck_dir / "state.json").exists() and (data_dir / FOCUS_TOTALS_FILE).exists()
+    ce = session.client("ce", region_name="us-east-1", config=_boto_config())
+    lines = []
+    say = lines.append
+    k = lambda v: f"${v:,.0f}"
+    if focus:
+        totals = pd.read_csv(data_dir / FOCUS_TOTALS_FILE, dtype={"month": str, "service": str}, keep_default_na=False)
+        months = sorted(totals["month"].unique())
+        s, e = _month_bounds(months[0], months[-1])
+        tp = {"Start": f"{s:%Y-%m-%d}", "End": f"{e:%Y-%m-%d}"}
+        rt = _dim("RECORD_TYPE", [v for v in _ce_dimension_values(ce, "RECORD_TYPE", tp) if _norm_label(v) in CE_RECORD_TYPES])
+        aws = _ce_totals(ce, tp, _and(rt, _dim("BILLING_ENTITY", ["AWS"])), "SERVICE")
+        aws = aws[~aws["service"].str.contains(NO_CARBON_SERVICE_RE)]
+        try:
+            names = price_list_service_codes(session, service_codes_cache)
+        except Exception as err:  # the comparison by month still stands
+            log.warning("Price List service codes not fetched (%s): FOCUS compared by month only", err)
+            names = None
+        _focus_against_ce(totals, aws, names, say, k)
+    else:
+        lines += _ce_pull_against_ce(ce, ck_dir, k)
+        state = json.loads((ck_dir / "state.json").read_text())
+        s, e = _month_bounds(state["params"]["start"], state["params"]["end"])
+        tp = {"Start": f"{s:%Y-%m-%d}", "End": f"{e:%Y-%m-%d}"}
+        rt = _dim("RECORD_TYPE", state["discovery"]["record_types"])
+    _check_entities_and_accounts(ce, tp, rt, data_dir, accounts, say, k)
+    return "\n".join(lines)
+
+
+def _ce_pull_against_ce(ce, ck_dir: Path, k) -> list:
+    """Section 1 of check for a Cost Explorer pull: Cost Explorer's totals against the saved pages."""
     state = json.loads((ck_dir / "state.json").read_text())
     disc = state["discovery"]
     s, e = _month_bounds(state["params"]["start"], state["params"]["end"])
     tp = {"Start": f"{s:%Y-%m-%d}", "End": f"{e:%Y-%m-%d}"}
-    ce = session.client("ce", region_name="us-east-1", config=_boto_config())
     rt = _dim("RECORD_TYPE", disc["record_types"])
     lines = []
     say = lines.append
-    k = lambda v: f"${v:,.0f}"
 
     # 1. Usage billed by AWS: Cost Explorer's totals against the saved pages
     aws = _ce_totals(ce, tp, _and(rt, _dim("BILLING_ENTITY", ["AWS"]) if disc["billing"] else None), "SERVICE")
@@ -1291,7 +1385,11 @@ def check_pull(session, data_dir: Path, accounts=()) -> str:
             - aws.groupby("service")["usd"].sum().reindex(sorted(set(aws["service"]) | set(saved["service"]))).fillna(0))
     off = diff[diff.abs() > 1.0].sort_values(key=abs, ascending=False)
     say("   Services that differ by more than $1: " + (", ".join(f"{n} {k(v)}" for n, v in off.head(10).items()) or "none"))
+    return lines
 
+
+def _check_entities_and_accounts(ce, tp, rt, data_dir: Path, accounts, say, k) -> None:
+    """Sections 2 and 3 of check, for either source."""
     # 2. Usage billed by other entities, such as AWS Marketplace
     entities = [x for x in _ce_dimension_values(ce, "BILLING_ENTITY", tp, rt) if x != "AWS"]
     say("\n2. Usage billed by other entities (outside the AWS-billed pull)")
@@ -1326,7 +1424,6 @@ def check_pull(session, data_dir: Path, accounts=()) -> str:
                 top = rows.groupby("service")["usd"].sum().nlargest(6)
                 if len(top):
                     say(f"     billed by {ent}: " + ", ".join(f"{n} {k(v)}" for n, v in top.items()))
-    return "\n".join(lines)
 
 
 def ec2_usage_detail(data_dir: Path, accounts) -> str:
@@ -1402,7 +1499,13 @@ def ec2_usage_detail(data_dir: Path, accounts) -> str:
 # Pull: FOCUS list-price spend (Databricks or Athena)
 # ---------------------------------------------------------------------------
 
-def focus_sql(table: str, start: str, end: str, dialect: str = "spark", extra_where: str | None = None) -> str:
+def focus_sql(table: str, start: str, end: str, dialect: str = "spark", extra_where: str | None = None,
+              usage_type: str | None = "x_UsageType", publisher: str | None = "PublisherName",
+              invoice_issuer: str | None = "InvoiceIssuerName") -> str:
+    """Usage per month, account, Region, service code and usage type, with its pricing quantity, list and billed
+    cost, as Cost Explorer's pull gives: Usage charges only (on-demand, Savings Plan and Reserved Instance covered
+    alike), no corrections. Rows from AWS Marketplace sellers are flagged for the caller. usage_type, publisher and
+    invoice_issuer are column names or SQL expressions; None where the table has no such column."""
     c = FOCUS_COLUMNS
     s, e = _month_bounds(start, end)
     if dialect == "athena":
@@ -1411,21 +1514,29 @@ def focus_sql(table: str, start: str, end: str, dialect: str = "spark", extra_wh
     else:
         month = f"date_format(date_trunc('MONTH', {c['period']}), 'yyyy-MM')"
         lo, hi = f"'{s:%Y-%m-%d}'", f"'{e:%Y-%m-%d}'"
+    aws_like = lambda col: "(" + " OR ".join(f"upper({col}) LIKE '{p}%'" for p in FOCUS_AWS_PREFIXES) + ")"
     providers = ", ".join(f"'{p}'" for p in FOCUS_PROVIDERS)
+    mine = f"upper({c['provider']}) IN ({providers})" + (f" OR {aws_like(invoice_issuer)}" if invoice_issuer else "")
+    market = (f"CASE WHEN {publisher} IS NULL OR {aws_like(publisher)} THEN 0 ELSE 1 END" if publisher else "0")
+    ut = f"coalesce({usage_type}, '')" if usage_type else "''"
     extra = f"\n  AND ({extra_where})" if extra_where else ""
     return f"""SELECT {month} AS month,
        {c['account']} AS account_id,
        coalesce({c['region']}, 'global') AS region,
-       coalesce({c['service']}, {c['service_fallback']}) AS service,
-       sum({c['list_cost']}) AS spend_usd,
-       sum(CASE WHEN {c['list_cost']} IS NULL THEN {c['billed_cost']} ELSE 0 END) AS billed_without_list_usd
+       coalesce({c['service']}, {c['service_name']}) AS service,
+       {ut} AS usage_type,
+       {market} AS marketplace,
+       CASE WHEN {market} = 1 THEN {c['service_name']} ELSE '' END AS service_name,
+       CASE WHEN {c['list_unit_price']} IS NULL THEN 0 ELSE 1 END AS has_list,
+       sum(coalesce({c['quantity']}, 0)) AS quantity,
+       sum(coalesce({c['list_cost']}, 0)) AS list_usd,
+       sum(coalesce({c['billed_cost']}, 0)) AS billed_usd
 FROM {table}
-WHERE upper({c['provider']}) IN ({providers})
+WHERE ({mine})
   AND {c['category']} = 'Usage'
   AND ({c['charge_class']} IS NULL OR {c['charge_class']} <> 'Correction')
-  AND coalesce({c['service']}, '') NOT LIKE 'AWS%Support%'
   AND {c['period']} >= {lo} AND {c['period']} < {hi}{extra}
-GROUP BY 1, 2, 3, 4"""
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8"""
 
 
 def _run_databricks(sql: str) -> pd.DataFrame:
@@ -1449,6 +1560,7 @@ def _run_databricks(sql: str) -> pd.DataFrame:
 
 
 def _run_athena(sql: str, session, database=None, workgroup=None, output=None) -> pd.DataFrame:
+    """Runs the query; reads its result file from S3 (a pull can return millions of rows), else pages through it."""
     ath = session.client("athena", config=_boto_config())
     kw = {"QueryString": sql, "WorkGroup": workgroup or "primary"}
     if database:
@@ -1457,12 +1569,21 @@ def _run_athena(sql: str, session, database=None, workgroup=None, output=None) -
         kw["ResultConfiguration"] = {"OutputLocation": output}
     qid = ath.start_query_execution(**kw)["QueryExecutionId"]
     while True:
-        status = ath.get_query_execution(QueryExecutionId=qid)["QueryExecution"]["Status"]
+        qe = ath.get_query_execution(QueryExecutionId=qid)["QueryExecution"]
+        status = qe["Status"]
         if status["State"] in ("SUCCEEDED", "FAILED", "CANCELLED"):
             break
         time.sleep(2)
     if status["State"] != "SUCCEEDED":
         raise SystemExit(f"Athena query {status['State']}: {status.get('StateChangeReason', '')}")
+    loc = qe.get("ResultConfiguration", {}).get("OutputLocation", "")
+    if loc.startswith("s3://") and loc.endswith(".csv"):
+        try:
+            bucket, key = loc[5:].split("/", 1)
+            body = session.client("s3", config=_boto_config()).get_object(Bucket=bucket, Key=key)["Body"]
+            return pd.read_csv(body, dtype=str, keep_default_na=False)
+        except Exception as err:  # no s3:GetObject on the results bucket: page through the API instead
+            log.info("Athena results not read from S3 (%s); paging through them", err)
     header, rows, token = None, [], None
     while True:
         kw = {"QueryExecutionId": qid, "MaxResults": 1000}
@@ -1481,28 +1602,116 @@ def _run_athena(sql: str, session, database=None, workgroup=None, output=None) -
     return pd.DataFrame(rows, columns=header)
 
 
-def pull_spend_focus(table, start, end, engine="databricks", extra_where=None, session=None, athena=None) -> pd.DataFrame:
-    """Spend at public list price (FOCUS ListCost) per account, Region, service and month."""
-    sql = focus_sql(table, start, end, "athena" if engine == "athena" else "spark", extra_where)
+def _focus_schema(table, run) -> set:
+    """The table's column names, lower-case, from a one-row query."""
+    return {str(x).lower() for x in run(f"SELECT * FROM {table} LIMIT 1").columns}
+
+
+def focus_spend(df: pd.DataFrame, prices_for=None) -> tuple:
+    """FOCUS query rows -> (spend.csv rows, totals for check), valued as the Cost Explorer source values them.
+
+    AWS-billed usage goes through value_usage, service by service: at the Price List's lowest public price of its
+    usage type when prices_for gives one ({service: usage types} -> prices), else at ListCost, else at billed cost.
+    Models sold through AWS Marketplace but run by Bedrock become BedrockMarketplace at their billed price; other
+    Marketplace products, and support plans, are left out, as in the Cost Explorer pull."""
+    df = df.copy()
+    df.columns = [str(c).lower() for c in df.columns]
+    for col in ("quantity", "list_usd", "billed_usd", "has_list", "marketplace"):
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+    for col in ("month", "account_id", "region", "service", "usage_type", "service_name"):
+        df[col] = df[col].fillna("").astype(str).str.strip()
+    df["month"] = df["month"].str[:7]
+    df["account_id"] = df["account_id"].str.zfill(12)
+    totals = df.groupby(["month", "service", "marketplace"], as_index=False)[["billed_usd", "list_usd"]].sum()
+    nocarbon = df["service"].str.contains(NO_CARBON_SERVICE_RE) | df["service_name"].str.contains(NO_CARBON_SERVICE_RE)
+    if nocarbon.any():
+        log.info("Left out, no infrastructure of their own: %s", ", ".join(sorted(set(df.loc[nocarbon, "service"]))))
+    mkt = df["marketplace"] > 0
+    bedrock = mkt & df["service_name"].str.contains(MARKETPLACE_RE)
+    dropped = df[mkt & ~bedrock].groupby("service_name")["billed_usd"].sum().nlargest(10)
+    if len(dropped):
+        log.info("AWS Marketplace products left out: %s", ", ".join(f"{n} ${v:,.0f}" for n, v in dropped.items()))
+    aws = df[~mkt & ~nocarbon]
+    prices = prices_for({svc: set(g["usage_type"]) - {""} for svc, g in aws.groupby("service")}) if prices_for else {}
+    outs, gaps, total, listed = [], [], 0.0, 0.0
+    for svc, g in aws.groupby("service", sort=True):
+        part = pd.DataFrame({"month": g["month"].to_numpy(), "account_id": g["account_id"].to_numpy(),
+                             "region": pd.Categorical(g["region"].to_numpy()),
+                             "usage_type": pd.Categorical(g["usage_type"].to_numpy()),
+                             "quantity": g["quantity"].to_numpy(float), "billed_usd": g["billed_usd"].to_numpy(float)})
+        lst = np.where(g["has_list"].to_numpy() > 0, g["list_usd"].to_numpy(float), np.nan)
+        agg, info = value_usage(part, svc, prices, lst)
+        outs.append(agg)
+        total, listed = total + info["total"], listed + info["listed"]
+        if info["gaps"] is not None:
+            gaps.append(info["gaps"])
+    mp = df[bedrock & ~nocarbon]
+    if len(mp):
+        agg = mp.groupby(["month", "account_id", "region"], as_index=False)["billed_usd"].sum().rename(
+            columns={"billed_usd": "spend_usd"})
+        agg["region"] = agg["region"].map(norm_region)
+        agg["service"], agg["component"], agg["family"], agg["bucket"] = MARKETPLACE_FEATURE, "", "", "Other"
+        agg["price_basis"], agg["billed_without_list_usd"] = "marketplace", 0.0
+        agg["normalized_hours"], agg["normalized_hours_usd"] = 0.0, 0.0
+        outs.append(agg[SPEND_COLUMNS])
+        usd = float(agg["spend_usd"].clip(lower=0).sum())
+        total, listed = total + usd, listed + usd
+        log.info("AWS Marketplace models on Bedrock: $%s at their billed price, as %s", f"{usd:,.0f}", MARKETPLACE_FEATURE)
+    out = pd.concat(outs, ignore_index=True) if outs else pd.DataFrame(columns=SPEND_COLUMNS)
+    share = listed / total if total > 0 else 0.0
+    log.info("Spend at public list price: %.1f%%", 100 * share)
+    if share < LIST_SHARE_MIN:
+        log.warning("Under %.0f%% of spend has a public price; the model will not be exportable", 100 * LIST_SHARE_MIN)
+    if gaps:
+        top = pd.concat(gaps, ignore_index=True).sort_values("billed_usd", ascending=False).head(10)
+        log.info("Largest usage without a public price: %s",
+                 ", ".join(f"{a}/{b or '?'} ${v:,.0f}" for a, b, v in zip(top["service"], top["usage_type"], top["billed_usd"])))
+    other = out[out["bucket"] == "Other"].groupby("service")["spend_usd"].sum().nlargest(15)
+    log.info("Largest Other services: %s", ", ".join(other.index))
+    return out[SPEND_COLUMNS], totals
+
+
+def pull_spend_focus(table, start, end, engine="databricks", extra_where=None, session=None, athena=None,
+                     usage_type="auto", cache_path=None) -> tuple:
+    """EXPERIMENTAL. Spend from a FOCUS table in Databricks or Athena, valued as the Cost Explorer source values it:
+    (spend.csv rows, monthly billed totals by service for check). usage_type: "auto" (x_UsageType when the table
+    has it), a column name or SQL expression, or "none"."""
+    log.warning("--source focus is experimental: it has not run on a real FOCUS export. Run check on the pull "
+                "before fitting on it, and say so in a contribution's pull request.")
+    run = (lambda q: _run_athena(q, session, **(athena or {}))) if engine == "athena" else _run_databricks
+    cols = _focus_schema(table, run)
+    c = FOCUS_COLUMNS
+    need = [c[k] for k in ("period", "account", "region", "service", "service_name", "quantity", "list_cost",
+                           "list_unit_price", "billed_cost", "provider", "category", "charge_class")]
+    missing = [x for x in need if x.lower() not in cols]
+    if missing:
+        raise SystemExit(f"The FOCUS table has no column {', '.join(missing)}: adjust FOCUS_COLUMNS")
+    if usage_type == "auto":
+        usage_type = c["usage_type"] if c["usage_type"].lower() in cols else None
+    elif usage_type in ("none", "", None):
+        usage_type = None
+    if usage_type is None:
+        log.warning("No usage type in the FOCUS table (AWS's FOCUS 1.2 export documents none; FOCUS 1.0 with AWS "
+                    "columns has x_UsageType): EC2 and S3 cannot be split by component, family or normalized hours, "
+                    "and services are valued at ListCost, licenses included. Fit with --no-components; such a model "
+                    "does not pool with others. --focus-usage-type names a column that holds AWS usage types")
+    publisher = c["publisher"] if c["publisher"].lower() in cols else None
+    issuer = c["invoice_issuer"] if c["invoice_issuer"].lower() in cols else None
+    if publisher is None:
+        log.warning("No %s column: AWS Marketplace products cannot be told apart; exclude them with --focus-where",
+                    c["publisher"])
+    sql = focus_sql(table, start, end, "athena" if engine == "athena" else "spark", extra_where,
+                    usage_type, publisher, issuer)
     log.info("FOCUS query (%s):\n%s", engine, sql)
-    df = _run_athena(sql, session, **(athena or {})) if engine == "athena" else _run_databricks(sql)
+    df = run(sql)
     if df.empty:
         raise SystemExit("The FOCUS query returned no rows: check FOCUS_COLUMNS, FOCUS_PROVIDERS and the dates.")
-    df.columns = [c.lower() for c in df.columns]
-    for col in ("spend_usd", "billed_without_list_usd"):
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
-    missing = df["billed_without_list_usd"].sum() / max(df["spend_usd"].sum() + df["billed_without_list_usd"].sum(), 1e-12)
-    log.info("Usage without a list price: %.2f%% of billed cost (left out)", 100 * missing)
-    if missing > 0.01:
-        log.warning("More than 1%% of usage has no ListCost; the coefficients of those services are biased low")
-    df["region"] = df["region"].map(norm_region)
-    df["account_id"] = df["account_id"].astype(str).str.zfill(12)
-    df["service"] = df["service"].astype(str)
-    df["bucket"] = df["service"].map(bucket_of)
-    df["price_basis"] = "list"
-    top = df[df["bucket"] == "Other"].groupby("service")["spend_usd"].sum().nlargest(15)
-    log.info("Largest Other services (check none is an AWS Marketplace product): %s", ", ".join(top.index))
-    return df[["month", "account_id", "region", "service", "bucket", "spend_usd", "price_basis", "billed_without_list_usd"]]
+    prices_for = None
+    if session is not None and usage_type is not None:
+        prices_for = lambda wanted: public_prices(session, wanted, {k: [k] for k in wanted}, cache_path)
+    elif usage_type is not None:
+        log.warning("No AWS session for the Price List: usage valued at ListCost, licenses included")
+    return focus_spend(df, prices_for)
 
 
 # ---------------------------------------------------------------------------
@@ -4260,7 +4469,8 @@ def main(argv=None):
     pp.add_argument("--start", required=True, help="first month, YYYY-MM")
     pp.add_argument("--end", required=True, help="last month, YYYY-MM (inclusive)")
     pp.add_argument("--source", choices=["ce", "focus"], default="ce",
-                    help="ce: Cost Explorer usage priced with the public Price List (default); focus: a FOCUS table")
+                    help="ce: Cost Explorer usage priced with the public Price List (default); focus: a FOCUS table "
+                         "in Databricks or Athena, EXPERIMENTAL: never run on a real export, check it before fitting")
     pp.add_argument("--price-cache", type=Path, default=Path.home() / ".cache" / "aws-carbon-intensity-pool" / "prices.json",
                     help="where public prices are cached between runs")
     pp.add_argument("--workers", type=int, default=4, help="Cost Explorer services queried in parallel")
@@ -4271,6 +4481,9 @@ def main(argv=None):
     pp.add_argument("--athena-workgroup")
     pp.add_argument("--athena-output", help="s3:// location for Athena results, if the workgroup has none")
     pp.add_argument("--focus-where", help="extra SQL condition, e.g. to exclude AWS Marketplace products")
+    pp.add_argument("--focus-usage-type", default="auto",
+                    help="column or SQL expression holding AWS usage types (auto: x_UsageType when the table has "
+                         "it; none: no usage type, whole services only)")
     pp.add_argument("--out", default="data", type=Path)
     pp.add_argument("--profile", help="AWS profile of the management (payer) account")
     pp.add_argument("--skip-carbon", action="store_true", help="refresh spend only")
@@ -4362,6 +4575,8 @@ def main(argv=None):
     pk.add_argument("--profile", help="AWS profile of the management (payer) account")
     pk.add_argument("--offline", action="store_true",
                     help="skip the Cost Explorer comparisons: only the chosen accounts' EC2 usage, from the saved pull")
+    pk.add_argument("--price-cache", type=Path, default=Path.home() / ".cache" / "aws-carbon-intensity-pool" / "prices.json",
+                    help="where the pull cached public prices (its service codes map Cost Explorer names, for a FOCUS pull)")
 
     pr = sub.add_parser("predict", help="estimate a project's monthly emissions")
     pr.add_argument("--model", default="model/model.json", type=Path)
@@ -4402,7 +4617,7 @@ def main(argv=None):
 
     if args.cmd == "pull":
         args.out.mkdir(parents=True, exist_ok=True)
-        needs_aws = not args.skip_carbon or args.source == "ce" or args.engine == "athena"
+        needs_aws = not args.skip_carbon or args.source == "ce" or args.engine == "athena" or bool(args.profile)
         session = _session(args.profile) if needs_aws else None
         if not args.skip_carbon:
             write_data_file(pull_carbon(session, args.start, args.end), args.out, "carbon.csv")
@@ -4410,17 +4625,21 @@ def main(argv=None):
             pull_spend_ce(session, args.start, args.end, args.price_cache, args.out / "checkpoint", args.workers,
                           args.fresh, args.out / "unpriced.csv", spend_path=args.out / "spend.csv.gz",
                           marketplace=args.marketplace)
+        else:
+            if not args.focus_table:
+                raise SystemExit("--focus-table is required with --source focus")
+            athena = {"database": args.athena_database, "workgroup": args.athena_workgroup, "output": args.athena_output}
+            spend, totals = pull_spend_focus(args.focus_table, args.start, args.end, args.engine, args.focus_where,
+                                             session, athena, args.focus_usage_type, args.price_cache)
+            remove_data_file(args.out, "spend.csv")
+            spend.to_csv(args.out / "spend.csv.gz", index=False, compression="gzip")
+            totals.to_csv(args.out / FOCUS_TOTALS_FILE, index=False)
+        if session is not None:
             try:  # Region price levels, for the grid prior of the Region multipliers
                 reference_prices(session, args.price_cache.with_name("region_prices.csv")).to_csv(
                     args.out / "region_prices.csv", index=False)
             except Exception as err:  # never lose a pull for it
                 log.warning("Region price levels not fetched (%s); the grid prior uses your own prices", err)
-        else:
-            if not args.focus_table:
-                raise SystemExit("--focus-table is required with --source focus")
-            athena = {"database": args.athena_database, "workgroup": args.athena_workgroup, "output": args.athena_output}
-            spend = pull_spend_focus(args.focus_table, args.start, args.end, args.engine, args.focus_where, session, athena)
-            write_data_file(spend, args.out, "spend.csv")
         log.info("Wrote %s", args.out)
 
     elif args.cmd == "fit":
@@ -4446,7 +4665,8 @@ def main(argv=None):
 
     elif args.cmd == "check":
         if not args.offline:
-            print(check_pull(_session(args.profile), args.data, args.accounts))
+            print(check_pull(_session(args.profile), args.data, args.accounts,
+                             args.price_cache.with_name("service_codes_v2.json")))
         if args.accounts:
             print(ec2_usage_detail(args.data, args.accounts))
 
