@@ -48,10 +48,14 @@ def dims(values):
 
 
 def groups(rows):
+    """Rows of (usage type, quantity, billed cost), or with AWS's public on-demand cost as a fourth value."""
+    def metrics(q, c, *public):
+        out = {"UsageQuantity": {"Amount": str(q), "Unit": "N/A"}, "UnblendedCost": {"Amount": str(c), "Unit": "USD"}}
+        if public:
+            out[m.PUBLIC_COST_METRIC] = {"Amount": str(public[0]), "Unit": "USD"}
+        return out
     return {"ResultsByTime": [{"TimePeriod": TP, "Total": {}, "Estimated": False, "Groups": [
-        {"Keys": [ACCOUNT, ut], "Metrics": {"UsageQuantity": {"Amount": str(q), "Unit": "N/A"},
-                                            "UnblendedCost": {"Amount": str(c), "Unit": "USD"}}}
-        for ut, q, c in rows]}], "DimensionValueAttributes": []}
+        {"Keys": [ACCOUNT, r[0]], "Metrics": metrics(*r[1:])} for r in rows]}], "DimensionValueAttributes": []}
 
 
 def product(ut, *tiers):
@@ -454,8 +458,8 @@ def test_check_compares_the_saved_pull_and_shows_marketplace_billing(tmp_path):
     ck = data / "checkpoint"
     ec2 = ck / "services" / m._slug("EC2 - Other") / "all"
     ec2.mkdir(parents=True)
-    pd.DataFrame([("2026-09", ACCOUNT, "EUW3-EBS:VolumeUsage.gp3", 500, 40.0)], columns=m.UNIT_COLS).to_csv(
-        ec2 / "p00000.csv.gz", index=False)
+    pd.DataFrame([("2026-09", ACCOUNT, "EUW3-EBS:VolumeUsage.gp3", 500, 40.0)], columns=m.UNIT_COLS[:5]).to_csv(
+        ec2 / "p00000.csv.gz", index=False)  # a page saved before the public on-demand cost was pulled
     (ck / "state.json").write_text(json.dumps({"params": {"start": "2026-09", "end": "2026-09"}, "discovery": {
         "record_types": ["Usage"], "billing": True, "services": ["AWS Countdown", "EC2 - Other"]}}))
     pd.DataFrame({"month": ["2026-09"] * 2, "account_id": [ACCOUNT] * 2, "region": ["eu-west-3"] * 2,
@@ -479,3 +483,63 @@ def test_check_compares_the_saved_pull_and_shows_marketplace_billing(tmp_path):
     assert "Claude Opus 5 (Amazon Bedrock Edition): $3,100 (pulled as BedrockMarketplace)" in report
     assert "...3333  tCO2e EC2 2.0, S3 0.0, CloudFront 0.0, Other 50.0" in report
     assert "billed by AWS Marketplace: Claude Opus 5 (Amazon Bedrock Edition) $3,100" in report
+
+
+def public_cost_session(refuse=False):
+    """EC2 hours the Price List prices (Linux 0.112, Windows 0.204: AWS's public cost includes the Windows license),
+    and an EC2 usage type it does not price."""
+    s = FakeSession()
+    ce, pr = s.stubs["ce"], s.stubs["pricing"]
+    ce.add_response("get_dimension_values", dims(["Usage"]))
+    ce.add_response("get_dimension_values", dims(["Amazon Elastic Compute Cloud - Compute", "EC2 - Other"]))
+    stub_service_codes(pr, {"AmazonEC2": "Amazon Elastic Compute Cloud"})
+    ce.add_response("get_dimension_values", dims(["eu-west-3"]))
+    ce.add_response("get_dimension_values", dims(["EUW3-BoxUsage:m5.large", "EUW3-Mystery"]))
+    base = m._and(m._dim("RECORD_TYPE", ["Usage"]), m._dim("BILLING_ENTITY", ["AWS"]))
+    grouped = [{"Type": "DIMENSION", "Key": "LINKED_ACCOUNT"}, {"Type": "DIMENSION", "Key": "USAGE_TYPE"}]
+    request = lambda svc, metrics: {"TimePeriod": TP, "Granularity": "MONTHLY", "Metrics": metrics,
+                                    "Filter": m._and(base, m._dim("SERVICE", [svc])), "GroupBy": grouped}
+    plain = ["UsageQuantity", "UnblendedCost"]
+    if refuse:
+        ce.add_client_error("get_cost_and_usage", service_error_code="ValidationException", http_status_code=400,
+                            service_message="Metrics: PublicOnDemandCost is not a valid value",
+                            expected_params=request("Amazon Elastic Compute Cloud - Compute", m.CE_METRICS))
+        ce.add_response("get_cost_and_usage", groups([("EUW3-BoxUsage:m5.large", 720, 60)]),
+                        request("Amazon Elastic Compute Cloud - Compute", plain))
+        ce.add_response("get_cost_and_usage", groups([("EUW3-Mystery", 10, 5)]), request("EC2 - Other", plain))
+    else:
+        ce.add_response("get_cost_and_usage", groups([("EUW3-BoxUsage:m5.large", 720, 60, 720 * 0.204)]),
+                        request("Amazon Elastic Compute Cloud - Compute", m.CE_METRICS))
+        ce.add_response("get_cost_and_usage", groups([("EUW3-Mystery", 10, 5, 6)]), request("EC2 - Other", m.CE_METRICS))
+    pr.add_response("get_products", price_list(product("EUW3-BoxUsage:m5.large", (0, 0.112)),
+                                               product("EUW3-BoxUsage:m5.large", (0, 0.204))))
+    ce.activate()
+    pr.activate()
+    return s
+
+
+def test_public_on_demand_cost_prices_what_the_price_list_cannot_and_checks_the_rest(tmp_path, monkeypatch):
+    monkeypatch.setitem(m._CE_STATE, "metrics", list(m.CE_METRICS))
+    s = public_cost_session()
+    out = m.pull_spend_ce(s, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1,
+                          marketplace=False, unpriced_path=tmp_path / "unpriced.csv")
+    s.stubs["ce"].assert_no_pending_responses()
+    by = out.groupby(["service", "component", "price_basis"])["spend_usd"].sum()
+    assert by[("AmazonEC2", "compute", "list")] == pytest.approx(720 * 0.112)  # the license-free Price List price
+    assert by[("AmazonEC2", "other", "list")] == pytest.approx(6)  # no Price List price: AWS's public cost, not billed 5
+    assert "billed" not in set(out["price_basis"])
+    check = pd.read_csv(tmp_path / m.PRICING_CHECK_FILE).set_index("usage_type")
+    assert check.loc["EUW3-BoxUsage:m5.large", "ratio"] == pytest.approx(0.112 / 0.204, rel=1e-3)  # the license
+    assert "EUW3-Mystery" not in check.index  # nothing to compare: the Price List has no price for it
+
+
+def test_a_refused_public_cost_metric_falls_back_to_billed_cost(tmp_path, monkeypatch):
+    monkeypatch.setitem(m._CE_STATE, "metrics", list(m.CE_METRICS))
+    s = public_cost_session(refuse=True)
+    out = m.pull_spend_ce(s, "2026-09", "2026-09", tmp_path / "prices.json", tmp_path / "ck", workers=1,
+                          marketplace=False, unpriced_path=tmp_path / "unpriced.csv")
+    s.stubs["ce"].assert_no_pending_responses()  # the metric left out of the retry and of every later request
+    by = out.groupby(["service", "component", "price_basis"])["spend_usd"].sum()
+    assert by[("AmazonEC2", "compute", "list")] == pytest.approx(720 * 0.112)
+    assert by[("AmazonEC2", "other", "billed")] == pytest.approx(5)
+    assert not (tmp_path / m.PRICING_CHECK_FILE).exists()

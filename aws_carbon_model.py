@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.7"
+SCRIPT_VERSION = "0.3.8"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -163,28 +163,41 @@ HOST_USAGE_RE = re.compile(r"^(?:[A-Z0-9]+-)?HostUsage:(?P<family>[a-z0-9-]+)$")
 # (docs.aws.amazon.com/ec2/latest/instancetypes/ec2-nitro-instances.html). A closed list: no new family is Xen-based.
 # i3.metal is on Nitro, but its family is counted here with the virtualized sizes. Most of them have since moved
 # to Nitro hardware (MIGRATION_YEARS); x1, x1e, i3, d2, h1, p2, p3, g3 and f1 were in no announced wave.
-# First availability of instance families, from AWS launch announcements (to the year). Families not listed take
-# the year of their generation number for m, c, r and t; others have no launch period and stay in their component.
+# First availability of instance families, from AWS launch announcements and the EC2 instance types guide's document
+# history (to the year; checked to November 2026). Families not listed take the year of their generation number for
+# m, c, r and t; others have no launch period and stay in their component.
 LAUNCH_YEARS = {
     "m1": 2006, "m2": 2009, "m3": 2012, "m4": 2015, "m5": 2017, "m5a": 2018, "m5d": 2018, "m5ad": 2018, "m5n": 2019,
     "m5dn": 2019, "m5zn": 2020, "m6g": 2020, "m6gd": 2020, "m6i": 2021, "m6id": 2021, "m6a": 2021, "m6in": 2022,
     "m6idn": 2022, "m7g": 2023, "m7gd": 2023, "m7i": 2023, "m7i-flex": 2023, "m7a": 2023, "m8g": 2024,
+    "m8gd": 2025, "m8i": 2025, "m8i-flex": 2025, "m8a": 2025, "m8gn": 2025, "m8gb": 2025, "m8azn": 2026, "m8id": 2026,
+    "m8in": 2026, "m8ib": 2026, "m8ine": 2026, "m8idn": 2026, "m8idb": 2026, "m9g": 2026, "m9gd": 2026,
     "c1": 2008, "c3": 2013, "c4": 2015, "c5": 2017, "c5d": 2018, "c5n": 2018, "c5a": 2020, "c5ad": 2020, "c6g": 2020,
     "c6gd": 2020, "c6gn": 2021, "c6i": 2021, "c6id": 2022, "c6a": 2022, "c6in": 2022, "c7g": 2022, "c7gd": 2023,
     "c7gn": 2023, "c7i": 2023, "c7i-flex": 2024, "c7a": 2023, "c8g": 2024,
+    "c8gd": 2025, "c8gn": 2025, "c8i": 2025, "c8i-flex": 2025, "c8a": 2025, "c8gb": 2025, "c8id": 2026, "c8in": 2026,
+    "c8ib": 2026, "c8ine": 2026, "c9g": 2026, "c9gd": 2026,
     "r3": 2014, "r4": 2016, "r5": 2018, "r5a": 2018, "r5d": 2018, "r5ad": 2018, "r5n": 2019, "r5dn": 2019, "r5b": 2020,
     "r6g": 2020, "r6gd": 2020, "r6i": 2021, "r6id": 2021, "r6a": 2022, "r6in": 2022, "r6idn": 2022, "r7g": 2023,
     "r7gd": 2023, "r7i": 2023, "r7iz": 2023, "r7a": 2023, "r8g": 2024,
-    "t1": 2010, "t2": 2014, "t3": 2018, "t3a": 2019, "t4g": 2020,
-    "x1": 2016, "x1e": 2017, "x2gd": 2021, "x2idn": 2021, "x2iedn": 2021, "x2iezn": 2021, "x8g": 2024, "z1d": 2018,
+    "r8gd": 2025, "r8i": 2025, "r8i-flex": 2025, "r8gn": 2025, "r8gb": 2025, "r8a": 2025, "r8id": 2026, "r8in": 2026,
+    "r8ib": 2026, "r8idn": 2026, "r8idb": 2026, "r9g": 2026, "r9gd": 2026,
+    "t1": 2010, "t2": 2014, "t3": 2018, "t3a": 2019, "t4g": 2020, "t8i": 2026, "t9g": 2026,
+    "x1": 2016, "x1e": 2017, "x2gd": 2021, "x2idn": 2021, "x2iedn": 2021, "x2iezn": 2021, "x8g": 2024, "x8aedz": 2025,
+    "x8i": 2026, "z1d": 2018,
     "i2": 2013, "i3": 2017, "i3en": 2019, "i4i": 2022, "i4g": 2022, "im4gn": 2021, "is4gen": 2021, "i7ie": 2024,
+    "i8g": 2024, "i7i": 2025, "i8ge": 2025,
     "d2": 2015, "d3": 2020, "d3en": 2020, "h1": 2017,
     "p2": 2016, "p3": 2017, "p3dn": 2018, "p4d": 2020, "p4de": 2022, "p5": 2023, "p5e": 2024, "p5en": 2024,
-    "g2": 2013, "g3": 2017, "g3s": 2018, "g4dn": 2019, "g4ad": 2020, "g5": 2021, "g5g": 2021, "g6": 2024, "g6e": 2024,
-    "inf1": 2019, "inf2": 2023, "trn1": 2022, "trn1n": 2023, "trn2": 2024, "dl1": 2021, "f1": 2016, "vt1": 2021,
-    "mac1": 2020, "mac2": 2022, "a1": 2018, "hpc6a": 2022, "hpc6id": 2022, "hpc7g": 2023, "hpc7a": 2023,
+    "p6-b200": 2025, "p6e-gb200": 2025, "p6-b300": 2025, "p6e-gb300": 2025,
+    "g2": 2013, "g3": 2017, "g3s": 2018, "g4dn": 2019, "g4ad": 2020, "g5": 2021, "g5g": 2021, "g6": 2024, "gr6": 2024,
+    "g6e": 2024, "g6f": 2025, "gr6f": 2025, "g7e": 2026, "g7": 2026,
+    "inf1": 2019, "inf2": 2023, "trn1": 2022, "trn1n": 2023, "trn2": 2024, "trn3": 2026, "dl1": 2021, "f1": 2016,
+    "f2": 2024, "vt1": 2021,
+    "mac1": 2020, "mac2": 2022, "mac2-m1ultra": 2024, "mac-m4": 2025, "mac-m4pro": 2025, "mac-m4max": 2026, "a1": 2018,
+    "hpc6a": 2022, "hpc6id": 2022, "hpc7g": 2023, "hpc7a": 2023, "hpc8a": 2026,
 }
-GENERATION_YEARS = {1: 2008, 2: 2013, 3: 2013, 4: 2015, 5: 2018, 6: 2021, 7: 2023, 8: 2024}
+GENERATION_YEARS = {1: 2008, 2: 2013, 3: 2013, 4: 2015, 5: 2018, 6: 2021, 7: 2023, 8: 2024, 9: 2026}
 LAUNCH_PERIODS = ((2016, "to2016"), (2019, "2017-19"), (2022, "2020-22"), (9999, "from2023"))
 
 
@@ -201,8 +214,8 @@ def launch_year(family) -> int | None:
     f = str(family)
     if f in LAUNCH_YEARS:
         return LAUNCH_YEARS[f]
-    if f.startswith("u7"):
-        return 2023
+    if f.startswith("u7"):  # u7i-12tb and u7in from May 2024, u7i-6tb, u7i-8tb and u7inh from December 2024
+        return 2024
     if f.startswith("u-"):
         return 2018
     mt = re.match(r"^([mcrt])(\d+)", f)
@@ -807,8 +820,12 @@ def load_grid(data_dir: Path | None = None) -> dict:
     return {str(r): (float(e), float(idx.get(str(r), np.nan))) for r, e in zip(g["region"], g["g_co2_per_kwh"])}
 
 
-CE_METRICS = ["UsageQuantity", "UnblendedCost"]
-UNIT_COLS = ["month", "account_id", "usage_type", "quantity", "billed_usd"]
+# PublicOnDemandCost (Cost Explorer, since November 2026): AWS's public on-demand cost of the usage, with the same
+# definition as CUR 2.0's cost analytics columns. It values usage the Price List lookup cannot price, and checks it.
+PUBLIC_COST_METRIC = "PublicOnDemandCost"
+CE_METRICS = ["UsageQuantity", "UnblendedCost", PUBLIC_COST_METRIC]
+UNIT_COLS = ["month", "account_id", "usage_type", "quantity", "billed_usd", "public_usd"]
+_CE_STATE = {"metrics": list(CE_METRICS)}  # without PUBLIC_COST_METRIC once Cost Explorer has refused it
 
 
 class Checkpoint:
@@ -850,14 +867,32 @@ def _slug(name: str) -> str:
 
 
 def _ce_page(ce, tp: dict, flt, token=None, second: str = "USAGE_TYPE"):
-    """One page of GetCostAndUsage grouped by account and usage type (or `second`, saved in the same column)."""
-    kw = {"TimePeriod": tp, "Granularity": "MONTHLY", "Metrics": CE_METRICS, "Filter": flt,
+    """One page of GetCostAndUsage grouped by account and usage type (or `second`, saved in the same column).
+    The public on-demand cost is NaN where Cost Explorer gives none (an older pull, a refused metric)."""
+    from botocore.exceptions import ClientError
+
+    kw = {"TimePeriod": tp, "Granularity": "MONTHLY", "Metrics": list(_CE_STATE["metrics"]), "Filter": flt,
           "GroupBy": [{"Type": "DIMENSION", "Key": "LINKED_ACCOUNT"}, {"Type": "DIMENSION", "Key": second}]}
     if token:
         kw["NextPageToken"] = token
-    resp = ce.get_cost_and_usage(**kw)
+    try:
+        resp = ce.get_cost_and_usage(**kw)
+    except ClientError as err:
+        e = err.response["Error"]
+        if e.get("Code") != "ValidationException" or PUBLIC_COST_METRIC not in kw["Metrics"] \
+                or PUBLIC_COST_METRIC not in e.get("Message", ""):
+            raise
+        log.warning("Cost Explorer refused the %s metric (%s): usage the Price List cannot price keeps its billed "
+                    "cost, and the repricing is not checked", PUBLIC_COST_METRIC, e.get("Message", ""))
+        _CE_STATE["metrics"] = [x for x in _CE_STATE["metrics"] if x != PUBLIC_COST_METRIC]
+        kw["Metrics"] = list(_CE_STATE["metrics"])
+        resp = ce.get_cost_and_usage(**kw)
+
+    def public(g):
+        v = g["Metrics"].get(PUBLIC_COST_METRIC)
+        return float(v["Amount"]) if v and v.get("Amount") not in (None, "") else float("nan")
     rows = [(str(t["TimePeriod"]["Start"])[:7], g["Keys"][0], g["Keys"][1],
-             float(g["Metrics"]["UsageQuantity"]["Amount"]), float(g["Metrics"]["UnblendedCost"]["Amount"]))
+             float(g["Metrics"]["UsageQuantity"]["Amount"]), float(g["Metrics"]["UnblendedCost"]["Amount"]), public(g))
             for t in resp.get("ResultsByTime", []) for g in t.get("Groups", [])]
     return rows, resp.get("NextPageToken")
 
@@ -930,9 +965,12 @@ def compress_checkpoint(ck_dir: Path) -> None:
 
 
 def _read_unit(folder: Path) -> pd.DataFrame:
-    """A query's saved pages, text columns as categories: a fraction of the memory of Python strings."""
-    frames = [pd.read_csv(f, dtype={c: "category" for c in TEXT_COLS} | {"quantity": float, "billed_usd": float})
+    """A query's saved pages, text columns as categories: a fraction of the memory of Python strings. Pages saved
+    before the public on-demand cost was pulled get it as NaN."""
+    frames = [pd.read_csv(f, dtype={c: "category" for c in TEXT_COLS} | {"quantity": float, "billed_usd": float,
+                                                                         "public_usd": float})
               for f in _page_files(folder)]
+    frames = [f if "public_usd" in f else f.assign(public_usd=np.nan) for f in frames]
     if not frames:
         return pd.DataFrame({c: pd.Categorical([]) if c in TEXT_COLS else np.array([], float) for c in UNIT_COLS})
     return _concat_categorical(frames)
@@ -991,8 +1029,10 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
 
     part: month, account_id, region, usage_type (categorical), quantity, billed_usd. Each row is valued at the
     public price of its usage type (prices[(svc, usage type)], the lowest over operating systems and engines),
-    else at list_usd where given and not NaN (FOCUS ListCost), else at its billed cost. Instance usage of EC2 is
-    also counted in normalized instance-hours. Rows are summed by month, account, Region, component and family.
+    else at list_usd where given and not NaN (AWS's own public on-demand cost: Cost Explorer's PublicOnDemandCost,
+    FOCUS ListCost), else at its billed cost. Instance usage of EC2 is also counted in normalized instance-hours.
+    Rows are summed by month, account, Region, component and family. info["compare"] holds, per usage type, the
+    Price List valuation next to list_usd for the same rows: licenses, Spot and tiers show up there.
     """
     uts, codes = part["usage_type"].cat.categories, part["usage_type"].cat.codes.to_numpy()
     unit = np.array([np.nan if prices.get((svc, u)) is None else prices[(svc, u)] for u in uts], float)[codes]
@@ -1018,7 +1058,14 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
     part["normalized_hours"] = hours
     part["normalized_hours_usd"] = np.where(hours > 0, part["spend_usd"].to_numpy(), 0.0)
     info = {"total": float(np.clip(spend, 0, None).sum()), "listed": float(spend[listed].sum()),
-            "billed": float(np.clip(billed, 0, None).sum()), "gaps": None}
+            "billed": float(np.clip(billed, 0, None).sum()), "gaps": None, "compare": None,
+            "from_list": float(spend[listed & ~priced].sum())}
+    if list_usd is not None:
+        both = priced & ~np.isnan(lst)
+        if both.any():
+            info["compare"] = pd.DataFrame({"usage_type": np.asarray(uts)[codes[both]], "price_list_usd": spend[both],
+                                            "aws_public_usd": lst[both]}).groupby("usage_type", as_index=False).sum() \
+                .assign(service=svc)
     if (~listed).any():
         info["gaps"] = part[~listed].groupby("usage_type", as_index=False, observed=True)[
             ["billed_usd", "quantity"]].sum().assign(service=svc)
@@ -1031,6 +1078,32 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
     agg["account_id"] = agg["account_id"].astype(str).str.zfill(12)
     agg["service"], agg["bucket"] = svc, bucket_of(svc)
     return agg[SPEND_COLUMNS], info
+
+
+PRICING_CHECK_FILE = "pricing_check.csv"
+
+
+def pricing_check(parts: list, path: Path | None, reference: str) -> pd.DataFrame | None:
+    """The Price List valuation against AWS's own public on-demand cost, usage type by usage type, logged and
+    written to path. Below 100%: licenses priced out, Spot at on-demand Linux; above: a tier or a match to check."""
+    if not parts:
+        log.info("No %s to check the Price List valuation against (a pull from before AWS added it)", reference)
+        return None
+    cmp = pd.concat(parts, ignore_index=True).groupby(["service", "usage_type"], as_index=False)[
+        ["price_list_usd", "aws_public_usd"]].sum()
+    cmp["ratio"] = (cmp["price_list_usd"] / cmp["aws_public_usd"].where(cmp["aws_public_usd"] > 0)).round(4)
+    cmp["gap_usd"] = cmp["price_list_usd"] - cmp["aws_public_usd"]
+    cmp = cmp.sort_values("gap_usd", key=abs, ascending=False)
+    ours, theirs = cmp["price_list_usd"].sum(), cmp["aws_public_usd"].sum()
+    log.info("Price List valuation against %s, on the usage both price: %.1f%% overall", reference,
+             100 * ours / theirs if theirs > 0 else float("nan"))
+    top = cmp.head(8)
+    log.info("Largest gaps (Price List minus AWS): %s", ", ".join(
+        f"{a}/{b} {r:.0%}" for a, b, r in zip(top["service"], top["usage_type"], top["ratio"].fillna(0))))
+    if path:
+        cmp.to_csv(path, index=False)
+        log.info("Price List valuation and %s, usage type by usage type: %s", reference, path)
+    return cmp
 
 
 def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
@@ -1183,18 +1256,22 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             if stale.exists():
                 stale.unlink()
         pd.DataFrame(columns=out_cols).to_csv(tmp_path, index=False, compression=gz)
-    outs, gap_parts, mixes, other_spend, hour_mix = [], [], {}, {}, {}
-    total = listed = billed_total = 0.0
+    outs, gap_parts, compare_parts, mixes, other_spend, hour_mix = [], [], [], {}, {}, {}
+    total = listed = billed_total = from_public = 0.0
     for name in services:
         part = service_rows(name)
         if part.empty:
             continue
         svc = code_of[name] or name
-        agg, info = value_usage(part, svc, prices)
+        pub = part["public_usd"].to_numpy(float)
+        agg, info = value_usage(part, svc, prices, np.where(pub > 0, pub, np.nan))
         del part
         total, listed, billed_total = total + info["total"], listed + info["listed"], billed_total + info["billed"]
+        from_public += info["from_list"]
         if info["gaps"] is not None:
             gap_parts.append(info["gaps"])
+        if info["compare"] is not None:
+            compare_parts.append(info["compare"])
         if svc in SERVICE_COMPONENTS:
             for c, v in agg.groupby("component", observed=True)["spend_usd"].sum().items():
                 mixes.setdefault(svc, {})[c] = mixes.get(svc, {}).get(c, 0.0) + float(v)
@@ -1236,6 +1313,11 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
     log.info("Spend at public list price: %.1f%%", 100 * share)
     if share < LIST_SHARE_MIN:
         log.warning("Under %.0f%% of spend has a public price; the model will not be exportable", 100 * LIST_SHARE_MIN)
+    if from_public > 0:
+        log.info("Usage the Price List cannot price, at Cost Explorer's public on-demand cost instead of billed: $%s",
+                 f"{from_public:,.0f}")
+    pricing_check(compare_parts, unpriced_path.with_name(PRICING_CHECK_FILE) if unpriced_path else None,
+                  "Cost Explorer's public on-demand cost")
     if gap_parts:
         gaps = pd.concat([g.astype({"usage_type": str}) for g in gap_parts], ignore_index=True).groupby(
             ["service", "usage_type"], as_index=False)[["billed_usd", "quantity"]].sum().sort_values("billed_usd", ascending=False)
@@ -1633,7 +1715,7 @@ def focus_spend(df: pd.DataFrame, prices_for=None) -> tuple:
         log.info("AWS Marketplace products left out: %s", ", ".join(f"{n} ${v:,.0f}" for n, v in dropped.items()))
     aws = df[~mkt & ~nocarbon]
     prices = prices_for({svc: set(g["usage_type"]) - {""} for svc, g in aws.groupby("service")}) if prices_for else {}
-    outs, gaps, total, listed = [], [], 0.0, 0.0
+    outs, gaps, compare, total, listed = [], [], [], 0.0, 0.0
     for svc, g in aws.groupby("service", sort=True):
         part = pd.DataFrame({"month": g["month"].to_numpy(), "account_id": g["account_id"].to_numpy(),
                              "region": pd.Categorical(g["region"].to_numpy()),
@@ -1645,6 +1727,10 @@ def focus_spend(df: pd.DataFrame, prices_for=None) -> tuple:
         total, listed = total + info["total"], listed + info["listed"]
         if info["gaps"] is not None:
             gaps.append(info["gaps"])
+        if info["compare"] is not None:
+            compare.append(info["compare"])
+    if prices:
+        pricing_check(compare, None, "FOCUS ListCost")
     mp = df[bedrock & ~nocarbon]
     if len(mp):
         agg = mp.groupby(["month", "account_id", "region"], as_index=False)["billed_usd"].sum().rename(

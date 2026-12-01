@@ -227,7 +227,7 @@ def test_check_shows_ec2_usage_types_of_chosen_accounts_offline(tmp_path, capsys
                   ("2026-01-01", "000000002222", "EUW1-HostUsage:u-6tb1", 744, 40000),
                   ("2026-01-01", "000000002222", "EUW3-BoxUsage:m5.xlarge", 100, 20),
                   ("2026-01-01", "000000003333", "EUW3-BoxUsage:m5.xlarge", 50, 10)],
-                 columns=m.UNIT_COLS).to_csv(pages / "p00000.csv.gz", index=False)
+                 columns=m.UNIT_COLS[:5]).to_csv(pages / "p00000.csv.gz", index=False)  # an older page: no public cost
     carbon = pd.DataFrame({"month": ["2026-01-01"] * 3, "account_id": ["000000001111", "000000002222", "000000003333"],
                            "region": ["eu-west-1"] * 3, "bucket": ["EC2"] * 3, "model_version": ["v3.0.1"] * 3,
                            "total_lbm_kg": [9000.0, 2000.0, 5.0], "scope2_lbm_kg": [5000.0, 1000.0, 3.0],
@@ -294,8 +294,11 @@ def test_a_contribution_with_xen_era_features_validates(tmp_path):
 
 
 def test_launch_periods_split_components_and_bahrain_is_left_out(tmp_path):
-    assert [m.launch_period(f) for f in ("m4", "x1e", "m5", "r6i", "m7i", "m9q", "u-6tb1", "u7i-12tb", "inf2", "zz")] \
+    assert [m.launch_period(f) for f in ("m4", "x1e", "m5", "r6i", "m7i", "m12q", "u-6tb1", "u7i-12tb", "inf2", "zz")] \
         == ["to2016", "2017-19", "2017-19", "2020-22", "from2023", "", "2017-19", "from2023", "from2023", ""]
+    assert [m.launch_year(f) for f in ("m8i", "c8gd", "r8in", "m9g", "c9gd", "r9g", "t9g", "x8i", "p6-b200", "trn3",
+                                       "u7inh-32tb", "m9q")] == [2025, 2025, 2026, 2026, 2026, 2026, 2026, 2026, 2025,
+                                                                 2026, 2024, 2026]
     logging.disable(logging.WARNING)
     carbon, spend = make_data(kg_per_hour={"m5": 0.0020, "m7a": 0.0010})
     bh = spend[spend["region"] == "eu-west-1"].assign(region="me-south-1")
