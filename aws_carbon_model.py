@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.15"
+SCRIPT_VERSION = "0.3.16"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -1865,8 +1865,10 @@ def _focus_schema(table, run) -> set:
 def focus_spend(df: pd.DataFrame, prices_for=None, waf_basis: str = "list") -> tuple:
     """FOCUS query rows -> (spend.csv rows, totals for check), valued as the Cost Explorer source values them.
 
-    AWS-billed usage goes through value_usage, service by service: at the Price List's lowest public price of its
-    usage type when prices_for gives one ({service: usage types} -> prices), else at ListCost, else at billed cost.
+    AWS-billed usage goes through value_usage, service by service, with ListCost in the role of Cost Explorer's
+    public on-demand cost: instance and node hours at the Price List's lowest public price of their usage type when
+    prices_for gives one ({service: usage types} -> prices), other usage at its ListCost, usage without a Price List
+    price at ListCost, else at billed cost.
     Models sold through AWS Marketplace but run by Bedrock become BedrockMarketplace at their billed price; other
     Marketplace products, and support plans, are left out, as in the Cost Explorer pull."""
     df = df.copy()
@@ -1996,7 +1998,7 @@ class Settings:
     min_spend: float = 10.0
     ridge: float = 1e-3
     alpha_shrink: float = 0.01
-    weight_power: float = 1.0
+    weight_power: float = 0.5     # rows weighted by 1 / (spend + median)^p: 0.5 ranked first by diagnose on the real estate
     folds: int = 5
     bootstrap: int = 50
     seed: int = 42
@@ -3372,7 +3374,7 @@ DIAGNOSE_KEYS = ("components", "cross_bucket", "alpha_buckets", "other_level", "
                  "ec2_era", "ec2_migration", "moved", "family_spread")
 PREPARE_KEYS = ("components", "cross_bucket", "other_level", "split_alpha", "ec2_unit", "ec2_split", "ec2_era",
                 "ec2_migration", "moved")
-DIAGNOSE_POWERS = (1.0, 0.5, 0.0)
+DIAGNOSE_POWERS = (0.5, 1.0, 0.0)  # the default first
 
 
 def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=None) -> str:
@@ -3503,7 +3505,8 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=None
             ec2_out = cv.get("ec2_wape_holdout", float("nan"))
             run = {"score": cv["improvement"] if np.isfinite(cv["improvement"]) else -1e9,
                    "ec2_out": ec2_out if np.isfinite(ec2_out) else 1e9, "label": label, "power": power,
-                   "default": all(spec[k] == defaults[k] for k in DIAGNOSE_KEYS), "ds": ds, "fits": fits, "cfg": c}
+                   "default": all(spec[k] == defaults[k] for k in DIAGNOSE_KEYS) and power == Settings().weight_power,
+                   "ds": ds, "fits": fits, "cfg": c}
             if better(run, best):
                 best = run
             if spec["components"] and better(run, best_comp):
@@ -3520,7 +3523,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=None
     chosen = best_comp or best
     label, power, ds, fits, bc = (chosen[k] for k in ("label", "power", "ds", "fits", "cfg"))
     del best, best_comp, chosen
-    flags = [f"--weight-power {power:g}"] + _fit_flags(bc)
+    flags = ([f"--weight-power {power:g}"] if power != Settings().weight_power else []) + _fit_flags(bc)
     say(f"\n3. Coefficients, best option: {label}, weights {power:.1f} "
         f"(kg per list-price $, at alpha = 1). To fit it: fit {' '.join(flags)}")
     by_scope = _ec2_view(ds, fits)["wape"]
@@ -4271,7 +4274,7 @@ def predict_project(model: dict, project: pd.DataFrame, year: int | None = None,
         elif service not in bases and region in regional:  # a service with a coefficient per Region
             parts = [(regional[region], 1.0)]
         elif service not in bases and named:
-            # not the pooled small Regions: they rest on a few accounts. Your Regions' average, by spend, and
+            # not the pooled small Regions: they rest on very little spend. Your Regions' average, by spend, and
             # a band spanning them, since AWS's figure for an unseen Region can sit anywhere among them
             shares = mixes.get(service, {})
             w = np.array([shares.get(f, 0.0) for f in named.values()], float)
@@ -4898,11 +4901,12 @@ def main(argv=None):
         sp.add_argument("--months", type=int, default=d.months, help="last N months used (0 = all)")
         sp.add_argument("--coverage", type=float, default=d.coverage, help="minimum share of Other spend for an own coefficient")
         sp.add_argument("--min-accounts", type=int, default=d.min_accounts)
-        sp.add_argument("--min-spend", type=float, default=d.min_spend, help="drop account-Region-months below this USD")
+        sp.add_argument("--min-spend", type=float, default=d.min_spend, help="drop account-Region-month-bucket rows below this USD")
         sp.add_argument("--ridge", type=float, default=d.ridge)
         sp.add_argument("--alpha-shrink", type=float, default=d.alpha_shrink)
         sp.add_argument("--weight-power", type=float, default=d.weight_power,
-                        help="0 = plain least squares (large rows count most), 1 = every row counts alike")
+                        help="0 = plain least squares (large rows count most), 1 = every row counts alike "
+                             "(default 0.5)")
         sp.add_argument("--alpha-buckets", default=d.alpha_buckets,
                         help="buckets the Region multipliers are fitted on: EC2,S3 (default), or all")
         sp.add_argument("--no-regional", dest="regional", action="store_false",
