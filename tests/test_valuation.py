@@ -74,7 +74,7 @@ def test_coverage_of_aws_public_cost_is_reported_by_month_and_service(caplog):
     with caplog.at_level("INFO"):
         share = m.public_coverage([info["coverage"]], "AWS")
     assert share["2026-08"] == 0 and share["2026-10"] == 1
-    assert "missing for much of the license-free usage of 2026-08 (0%)" in caplog.text
+    assert "missing for much of the usage to value at it in 2026-08 (0%)" in caplog.text
     assert m.public_coverage([info["coverage"].assign(covered_usd=0.0)], "AWS") is None  # a pull without it
 
 
@@ -112,3 +112,14 @@ def test_licenses_billed_as_usage_of_their_own_are_left_out():
     rows, info = m.value_usage(rds, "AmazonRDS", prices, np.array([250.0, 700.0]))
     assert rows["spend_usd"].sum() == pytest.approx(730 * 0.342)
     assert list(info["license_only"]["usage_type"]) == ["EU-SQLServerLicenseUsage"]
+
+
+def test_shield_protected_waf_keeps_the_standard_waf_price(caplog):
+    waf = part([("EU-ShieldProtected-RuleV2", 7300, 0.0), ("EU-RuleV2", 730, 1.0)])
+    prices = {("awswaf", "EU-ShieldProtected-RuleV2"): 0.00137, ("awswaf", "EU-RuleV2"): 0.00137}
+    rows, info = m.value_usage(waf, "awswaf", prices, np.array([np.nan, 1.0]))  # within Shield: no public cost
+    assert rows["spend_usd"].sum() == pytest.approx(7300 * 0.00137 + 1.0)  # the unprotected rule at AWS's cost
+    assert info["coverage"]["free_usd"].sum() == pytest.approx(730 * 0.00137)  # only the unprotected rule to cover
+    with caplog.at_level("INFO"):
+        m.public_coverage([info["coverage"]], "AWS")
+    assert "missing" not in caplog.text

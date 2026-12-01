@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.11"
+SCRIPT_VERSION = "0.3.12"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -1018,16 +1018,23 @@ def _run_all(func, items, workers: int, label: str):
                 log.info("%s: %d/%d done", label, i, len(items))
 
 
-# Usage whose price can include a license (operating system, database engine, pre-installed software): valued at the
-# Price List's lowest price over those, since licenses carry no carbon. Other usage that shares a usage type across
-# products priced differently (Application, Network and Gateway Load Balancers; EFS reads and writes; tiers) is
-# valued at AWS's own public on-demand cost when the source gives it: the lowest price would undervalue it.
-# ElastiCache and MemoryDB node hours are priced by engine on the same nodes (Valkey below Redis OSS and Memcached):
-# the engine premium is priced out the same way, so coefficients do not depend on a contributor's engine mix.
-LICENSED_USAGE = {"AmazonEC2": re.compile(r"(BoxUsage|SpotUsage|DedicatedUsage|UnusedBox|UnusedDed|HostUsage):"),
-                  "AmazonRDS": re.compile(r"(InstanceUsage|Multi-AZUsage|Multi-AZClusterUsage)"),
-                  "AmazonElastiCache": re.compile(r"NodeUsage:"),
-                  "AmazonMemoryDB": re.compile(r"NodeUsage:")}
+# Usage valued at the Price List whatever AWS's own public cost of it, so that coefficients do not depend on a
+# contributor's licenses, engines or subscriptions:
+# - usage whose price can include a license (operating system, database engine, pre-installed software), at the
+#   lowest price over those, since licenses carry no carbon;
+# - ElastiCache and MemoryDB node hours, priced by engine on the same nodes (Valkey below Redis OSS and Memcached):
+#   the engine premium is priced out the same way;
+# - AWS WAF on resources protected by Shield Advanced (ShieldProtected- usage types): included in the subscription,
+#   so billed $0 with no public price of its own, and valued at the standard WAF price of the same usage type
+#   (PRICE_NAME_ALIASES): the inspection work is the same as on resources outside Shield.
+# Other usage that shares a usage type across products priced differently (Application, Network and Gateway Load
+# Balancers; EFS reads and writes; tiers) is valued at AWS's own public on-demand cost when the source gives it: the
+# lowest price would undervalue it.
+PRICE_LIST_USAGE = {"AmazonEC2": re.compile(r"(BoxUsage|SpotUsage|DedicatedUsage|UnusedBox|UnusedDed|HostUsage):"),
+                    "AmazonRDS": re.compile(r"(InstanceUsage|Multi-AZUsage|Multi-AZClusterUsage)"),
+                    "AmazonElastiCache": re.compile(r"NodeUsage:"),
+                    "AmazonMemoryDB": re.compile(r"NodeUsage:"),
+                    "awswaf": re.compile(r"ShieldProtected-")}
 # Licenses billed as usage of their own (RDS for SQL Server's unbundled license fees, AmazonRDSOCPULicenseFees /
 # SQLServerLicenseUsage): no carbon, so left out, as licenses included in instance hours are priced out.
 LICENSE_ONLY_RE = re.compile(r"license_?(usage|fees?)", re.IGNORECASE)
@@ -1043,9 +1050,9 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
 
     part: month, account_id, region, usage_type (categorical), quantity, billed_usd. list_usd, where given and not
     NaN, is AWS's own public on-demand cost of the row (Cost Explorer's PublicOnDemandCost, FOCUS ListCost).
-    - Usage that can carry a license or an engine premium (LICENSED_USAGE: EC2 and RDS instance hours, ElastiCache
-      and MemoryDB node hours) is valued at the Price List's lowest public price of its usage type over operating
-      systems and engines (prices[(svc, usage type)]);
+    - Usage that can carry a license, an engine premium or a subscription (PRICE_LIST_USAGE: EC2 and RDS instance
+      hours, ElastiCache and MemoryDB node hours, Shield-protected WAF) is valued at the Price List's lowest public
+      price of its usage type over operating systems and engines (prices[(svc, usage type)]);
     - other usage at AWS's public on-demand cost when it is positive, since the lowest price over products sharing a
       usage type (load balancer kinds, EFS reads and writes) would undervalue it, else at the Price List price;
     - usage the Price List cannot price at AWS's public on-demand cost, else at its billed cost;
@@ -1073,7 +1080,7 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
     unit = np.array([np.nan if prices.get((svc, u)) is None else prices[(svc, u)] for u in uts], float)[codes]
     qty, billed = part["quantity"].to_numpy(float), part["billed_usd"].to_numpy(float)
     priced = ~np.isnan(unit) & (qty > 0)
-    rx = LICENSED_USAGE.get(svc)
+    rx = PRICE_LIST_USAGE.get(svc)
     licensed = (np.array([bool(rx.search(str(u))) for u in uts], bool)[codes] if rx is not None and len(uts)
                 else np.zeros(len(part), bool))
     by_list = qty * np.nan_to_num(unit)
@@ -1108,7 +1115,7 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
                 "usage_type": np.asarray(uts)[codes[both]], "price_list_usd": by_list[both], "aws_public_usd": lst[both],
                 "valued_at": np.where(public[both], "aws_public", "price_list")}).groupby(
                 ["usage_type", "valued_at"], as_index=False).sum().assign(service=svc)
-        free = priced & ~licensed & (by_list > 0)  # where AWS's cost should replace the Price List's lowest price
+        free = priced & ~licensed & (by_list > 0)  # where AWS's cost should replace the Price List price
         if free.any():
             info["coverage"] = pd.DataFrame({
                 "month": part["month"].astype(str).to_numpy()[free], "free_usd": by_list[free],
@@ -1142,8 +1149,8 @@ def pricing_check(parts: list, path: Path | None, reference: str) -> pd.DataFram
     cmp["ratio"] = (cmp["price_list_usd"] / cmp["aws_public_usd"].where(cmp["aws_public_usd"] > 0)).round(4)
     cmp["gap_usd"] = cmp["price_list_usd"] - cmp["aws_public_usd"]
     cmp = cmp.sort_values("gap_usd", key=abs, ascending=False)
-    for kind, what in (("price_list", "usage that can carry a license or engine premium, valued at the Price List "
-                                      "(the gap: licenses, engine premiums and Spot priced out)"),
+    for kind, what in (("price_list", "usage valued at the Price List on purpose (the gap: licenses, engine "
+                                      "premiums and Spot priced out, Shield-protected WAF priced in)"),
                        ("aws_public", "other usage, valued at AWS's cost (the gap: what the Price List would have "
                                       "missed)")):
         sel = cmp[cmp["valued_at"] == kind]
@@ -1172,8 +1179,8 @@ PUBLIC_COVERAGE_DROP = 0.10  # a month this far below the median coverage is rep
 
 
 def public_coverage(parts: list, reference: str) -> pd.Series | None:
-    """How much license-free usage took AWS's public cost rather than the Price List's lowest price, by its Price
-    List value, overall and month by month. A month or a service where AWS's cost is missing keeps the old valuation,
+    """How much of the usage to value at AWS's public cost (all but PRICE_LIST_USAGE) found it, rather than keeping
+    the Price List's lowest price, by its Price List value, overall and month by month. A month or a service where AWS's cost is missing keeps the old valuation,
     which the fit would read as a change of intensity: both are reported."""
     if not parts:
         return None
@@ -1182,17 +1189,18 @@ def public_coverage(parts: list, reference: str) -> pd.Series | None:
         return None  # a pull from before AWS added it, already reported
     by_month = cov.groupby("month")[["free_usd", "covered_usd"]].sum()
     share = (by_month["covered_usd"] / by_month["free_usd"]).sort_index()
-    log.info("License-free usage valued at %s: %.1f%% of it at Price List value, by month from %.0f%% to %.0f%%",
+    log.info("Usage to value at %s (all but licensed hours and Shield-protected WAF): %.1f%% of it found, at Price "
+             "List value, by month from %.0f%% to %.0f%%",
              reference, 100 * cov["covered_usd"].sum() / cov["free_usd"].sum(), 100 * share.min(), 100 * share.max())
     low = share[share < share.median() - PUBLIC_COVERAGE_DROP]
     if len(low):
-        log.warning("%s is missing for much of the license-free usage of %s: those months keep the Price List's "
+        log.warning("%s is missing for much of the usage to value at it in %s: those months keep the Price List's "
                     "lowest price, so their valuation differs from the others'. Leave them out of the window, or "
                     "re-pull them with --fresh", reference, ", ".join(f"{m} ({v:.0%})" for m, v in low.items()))
     by_svc = cov.groupby("service")[["free_usd", "covered_usd"]].sum()
     gaps = by_svc[(by_svc["covered_usd"] < 0.5 * by_svc["free_usd"]) & (by_svc["free_usd"] > 0.01 * by_svc["free_usd"].sum())]
     if len(gaps):
-        log.warning("%s is missing for most of the license-free usage of %s, valued at the Price List's lowest price "
+        log.warning("%s is missing for most of the usage to value at it in %s, valued at the Price List's lowest price "
                     "instead", reference, ", ".join(f"{k} ({r.covered_usd / r.free_usd:.0%})"
                                                      for k, r in gaps.sort_values("free_usd", ascending=False).iterrows()))
     return share
