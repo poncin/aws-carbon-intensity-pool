@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.10"
+SCRIPT_VERSION = "0.3.11"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -1022,8 +1022,15 @@ def _run_all(func, items, workers: int, label: str):
 # Price List's lowest price over those, since licenses carry no carbon. Other usage that shares a usage type across
 # products priced differently (Application, Network and Gateway Load Balancers; EFS reads and writes; tiers) is
 # valued at AWS's own public on-demand cost when the source gives it: the lowest price would undervalue it.
+# ElastiCache and MemoryDB node hours are priced by engine on the same nodes (Valkey below Redis OSS and Memcached):
+# the engine premium is priced out the same way, so coefficients do not depend on a contributor's engine mix.
 LICENSED_USAGE = {"AmazonEC2": re.compile(r"(BoxUsage|SpotUsage|DedicatedUsage|UnusedBox|UnusedDed|HostUsage):"),
-                  "AmazonRDS": re.compile(r"(InstanceUsage|Multi-AZUsage|Multi-AZClusterUsage)")}
+                  "AmazonRDS": re.compile(r"(InstanceUsage|Multi-AZUsage|Multi-AZClusterUsage)"),
+                  "AmazonElastiCache": re.compile(r"NodeUsage:"),
+                  "AmazonMemoryDB": re.compile(r"NodeUsage:")}
+# Licenses billed as usage of their own (RDS for SQL Server's unbundled license fees, AmazonRDSOCPULicenseFees /
+# SQLServerLicenseUsage): no carbon, so left out, as licenses included in instance hours are priced out.
+LICENSE_ONLY_RE = re.compile(r"license_?(usage|fees?)", re.IGNORECASE)
 
 SPEND_COLUMNS = ["month", "account_id", "region", "service", "component", "family", "bucket", "spend_usd", "price_basis",
                  "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
@@ -1036,16 +1043,33 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
 
     part: month, account_id, region, usage_type (categorical), quantity, billed_usd. list_usd, where given and not
     NaN, is AWS's own public on-demand cost of the row (Cost Explorer's PublicOnDemandCost, FOCUS ListCost).
-    - Usage that can carry a license (LICENSED_USAGE: EC2 and RDS instance hours) is valued at the Price List's
-      lowest public price of its usage type over operating systems and engines (prices[(svc, usage type)]);
+    - Usage that can carry a license or an engine premium (LICENSED_USAGE: EC2 and RDS instance hours, ElastiCache
+      and MemoryDB node hours) is valued at the Price List's lowest public price of its usage type over operating
+      systems and engines (prices[(svc, usage type)]);
     - other usage at AWS's public on-demand cost when it is positive, since the lowest price over products sharing a
       usage type (load balancer kinds, EFS reads and writes) would undervalue it, else at the Price List price;
-    - usage the Price List cannot price at AWS's public on-demand cost, else at its billed cost.
+    - usage the Price List cannot price at AWS's public on-demand cost, else at its billed cost;
+    - licenses billed as usage of their own (LICENSE_ONLY_RE on the service or usage type) are left out, listed in
+      info["license_only"].
     Instance usage of EC2 is also counted in normalized instance-hours. Rows are summed by month, account, Region,
     component and family. info["compare"] holds, per usage type, the Price List valuation next to AWS's public cost
     for the same rows, and which of the two the rows were valued at.
     """
     uts, codes = part["usage_type"].cat.categories, part["usage_type"].cat.codes.to_numpy()
+    only = (np.ones(len(part), bool) if LICENSE_ONLY_RE.search(svc) else
+            np.array([bool(LICENSE_ONLY_RE.search(str(u))) for u in uts], bool)[codes] if len(uts) else
+            np.zeros(len(part), bool))
+    license_only = None
+    if only.any():
+        license_only = part[only].groupby("usage_type", as_index=False, observed=True)["billed_usd"].sum().assign(
+            service=svc)
+        part = part[~only].reset_index(drop=True)
+        codes = codes[~only]
+        list_usd = None if list_usd is None else np.asarray(list_usd, float)[~only]
+        if part.empty:
+            return pd.DataFrame(columns=SPEND_COLUMNS), {
+                "total": 0.0, "listed": 0.0, "billed": 0.0, "gaps": None, "compare": None, "coverage": None,
+                "from_list": 0.0, "from_public": 0.0, "license_only": license_only}
     unit = np.array([np.nan if prices.get((svc, u)) is None else prices[(svc, u)] for u in uts], float)[codes]
     qty, billed = part["quantity"].to_numpy(float), part["billed_usd"].to_numpy(float)
     priced = ~np.isnan(unit) & (qty > 0)
@@ -1075,7 +1099,8 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
     part["normalized_hours_usd"] = np.where(hours > 0, part["spend_usd"].to_numpy(), 0.0)
     info = {"total": float(np.clip(spend, 0, None).sum()), "listed": float(spend[listed].sum()),
             "billed": float(np.clip(billed, 0, None).sum()), "gaps": None, "compare": None, "coverage": None,
-            "from_list": float(spend[public & ~priced].sum()), "from_public": float(spend[public & priced].sum())}
+            "from_list": float(spend[public & ~priced].sum()), "from_public": float(spend[public & priced].sum()),
+            "license_only": license_only}
     if list_usd is not None:
         both = priced & ~np.isnan(lst) & (lst > 0)
         if both.any():
@@ -1117,8 +1142,8 @@ def pricing_check(parts: list, path: Path | None, reference: str) -> pd.DataFram
     cmp["ratio"] = (cmp["price_list_usd"] / cmp["aws_public_usd"].where(cmp["aws_public_usd"] > 0)).round(4)
     cmp["gap_usd"] = cmp["price_list_usd"] - cmp["aws_public_usd"]
     cmp = cmp.sort_values("gap_usd", key=abs, ascending=False)
-    for kind, what in (("price_list", "usage that can carry a license, valued at the Price List (the gap: licenses "
-                                      "and Spot priced out)"),
+    for kind, what in (("price_list", "usage that can carry a license or engine premium, valued at the Price List "
+                                      "(the gap: licenses, engine premiums and Spot priced out)"),
                        ("aws_public", "other usage, valued at AWS's cost (the gap: what the Price List would have "
                                       "missed)")):
         sel = cmp[cmp["valued_at"] == kind]
@@ -1132,6 +1157,15 @@ def pricing_check(parts: list, path: Path | None, reference: str) -> pd.DataFram
         cmp.to_csv(path, index=False)
         log.info("Price List valuation and %s, usage type by usage type: %s", reference, path)
     return cmp
+
+
+def license_only_log(parts: list) -> None:
+    if parts:
+        lic = pd.concat([p.astype({"usage_type": str}) for p in parts], ignore_index=True)
+        lic = lic.groupby(["service", "usage_type"], as_index=False)["billed_usd"].sum().sort_values(
+            "billed_usd", ascending=False)
+        log.info("Left out, licenses billed as usage of their own: %s", ", ".join(
+            f"{a}/{b}" for a, b in zip(lic["service"].head(8), lic["usage_type"].head(8))))
 
 
 PUBLIC_COVERAGE_DROP = 0.10  # a month this far below the median coverage is reported
@@ -1314,7 +1348,8 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             if stale.exists():
                 stale.unlink()
         pd.DataFrame(columns=out_cols).to_csv(tmp_path, index=False, compression=gz)
-    outs, gap_parts, compare_parts, cover_parts, mixes, other_spend, hour_mix = [], [], [], [], {}, {}, {}
+    outs, gap_parts, compare_parts, cover_parts, license_parts = [], [], [], [], []
+    mixes, other_spend, hour_mix = {}, {}, {}
     total = listed = billed_total = from_public = 0.0
     for name in services:
         part = service_rows(name)
@@ -1332,6 +1367,10 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             compare_parts.append(info["compare"])
         if info["coverage"] is not None:
             cover_parts.append(info["coverage"])
+        if info["license_only"] is not None:
+            license_parts.append(info["license_only"])
+        if agg.empty:
+            continue
         if svc in SERVICE_COMPONENTS:
             for c, v in agg.groupby("component", observed=True)["spend_usd"].sum().items():
                 mixes.setdefault(svc, {})[c] = mixes.get(svc, {}).get(c, 0.0) + float(v)
@@ -1376,6 +1415,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
     if from_public > 0:
         log.info("Usage the Price List cannot price, at Cost Explorer's public on-demand cost instead of billed: $%s",
                  f"{from_public:,.0f}")
+    license_only_log(license_parts)
     public_coverage(cover_parts, "Cost Explorer's public on-demand cost")
     pricing_check(compare_parts, unpriced_path.with_name(PRICING_CHECK_FILE) if unpriced_path else None,
                   "Cost Explorer's public on-demand cost")
@@ -1776,7 +1816,7 @@ def focus_spend(df: pd.DataFrame, prices_for=None) -> tuple:
         log.info("AWS Marketplace products left out: %s", ", ".join(f"{n} ${v:,.0f}" for n, v in dropped.items()))
     aws = df[~mkt & ~nocarbon]
     prices = prices_for({svc: set(g["usage_type"]) - {""} for svc, g in aws.groupby("service")}) if prices_for else {}
-    outs, gaps, compare, cover, total, listed = [], [], [], [], 0.0, 0.0
+    outs, gaps, compare, cover, licenses, total, listed = [], [], [], [], [], 0.0, 0.0
     for svc, g in aws.groupby("service", sort=True):
         part = pd.DataFrame({"month": g["month"].to_numpy(), "account_id": g["account_id"].to_numpy(),
                              "region": pd.Categorical(g["region"].to_numpy()),
@@ -1784,7 +1824,10 @@ def focus_spend(df: pd.DataFrame, prices_for=None) -> tuple:
                              "quantity": g["quantity"].to_numpy(float), "billed_usd": g["billed_usd"].to_numpy(float)})
         lst = np.where(g["has_list"].to_numpy() > 0, g["list_usd"].to_numpy(float), np.nan)
         agg, info = value_usage(part, svc, prices, lst)
-        outs.append(agg)
+        if len(agg):
+            outs.append(agg)
+        if info["license_only"] is not None:
+            licenses.append(info["license_only"])
         total, listed = total + info["total"], listed + info["listed"]
         if info["gaps"] is not None:
             gaps.append(info["gaps"])
@@ -1792,6 +1835,7 @@ def focus_spend(df: pd.DataFrame, prices_for=None) -> tuple:
             compare.append(info["compare"])
         if info["coverage"] is not None:
             cover.append(info["coverage"])
+    license_only_log(licenses)
     if prices:
         public_coverage(cover, "FOCUS ListCost")
         pricing_check(compare, None, "FOCUS ListCost")

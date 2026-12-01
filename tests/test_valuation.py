@@ -87,3 +87,28 @@ def test_pricing_check_lists_kept_and_avoided_gaps_apart(caplog):
     assert len(lines) == 2
     assert "license" in lines[0] and "AmazonEC2/EU-BoxUsage:m5.xlarge 54%" in lines[0] and "AWSELB" not in lines[0]
     assert "AWS's cost" in lines[1] and "AWSELB/EU-LoadBalancerUsage 54%" in lines[1] and "AmazonEC2" not in lines[1]
+
+
+def test_engine_premium_priced_out_of_elasticache_and_memorydb_nodes():
+    cache = part([("EU-NodeUsage:cache.r7g.large", 730, 200.0), ("EU-ElastiCache:BackupUsage", 100, 8.5)])
+    prices = {("AmazonElastiCache", "EU-NodeUsage:cache.r7g.large"): 0.2224,  # Valkey, the lowest of the engines
+              ("AmazonElastiCache", "EU-ElastiCache:BackupUsage"): 0.085}
+    rows, info = m.value_usage(cache, "AmazonElastiCache", prices, np.array([730 * 0.278, 8.5]))  # Redis OSS nodes
+    assert rows["spend_usd"].sum() == pytest.approx(730 * 0.2224 + 8.5)
+    assert info["compare"].set_index("usage_type").loc["EU-NodeUsage:cache.r7g.large", "valued_at"] == "price_list"
+    db = part([("EU-NodeUsage:db.r7g.large", 730, 250.0)])
+    rows, _ = m.value_usage(db, "AmazonMemoryDB", {("AmazonMemoryDB", "EU-NodeUsage:db.r7g.large"): 0.24},
+                            np.array([730 * 0.343]))
+    assert rows["spend_usd"].sum() == pytest.approx(730 * 0.24)
+
+
+def test_licenses_billed_as_usage_of_their_own_are_left_out():
+    fees = part([("EU-SQLServerLicenseUsage", 2920, 700.0)])
+    rows, info = m.value_usage(fees, "AmazonRDSOCPULicenseFees", {("AmazonRDSOCPULicenseFees", "EU-SQLServerLicenseUsage"): 0.05},
+                               np.array([700.0]))
+    assert rows.empty and info["total"] == 0 and info["license_only"]["billed_usd"].sum() == pytest.approx(700)
+    rds = part([("EU-InstanceUsage:db.m5.xl", 730, 250.0), ("EU-SQLServerLicenseUsage", 2920, 700.0)])
+    prices = {("AmazonRDS", "EU-InstanceUsage:db.m5.xl"): 0.342, ("AmazonRDS", "EU-SQLServerLicenseUsage"): 0.05}
+    rows, info = m.value_usage(rds, "AmazonRDS", prices, np.array([250.0, 700.0]))
+    assert rows["spend_usd"].sum() == pytest.approx(730 * 0.342)
+    assert list(info["license_only"]["usage_type"]) == ["EU-SQLServerLicenseUsage"]
