@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.14"
+SCRIPT_VERSION = "0.3.15"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -1031,7 +1031,7 @@ def _run_all(func, items, workers: int, label: str):
 # Balancers; EFS reads and writes; tiers) is valued at AWS's own public on-demand cost when the source gives it: the
 # lowest price would undervalue it.
 PRICE_LIST_USAGE = {"AmazonEC2": re.compile(r"(BoxUsage|SpotUsage|DedicatedUsage|UnusedBox|UnusedDed|HostUsage):"),
-                    "AmazonRDS": re.compile(r"(InstanceUsage|Multi-AZUsage|Multi-AZClusterUsage)"),
+                    "AmazonRDS": re.compile(r"(InstanceUsage|Multi-AZUsage|Multi-AZClusterUsage|MirrorUsage)"),
                     "AmazonElastiCache": re.compile(r"NodeUsage:"),
                     "AmazonMemoryDB": re.compile(r"NodeUsage:"),
                     "awswaf": re.compile(r"ShieldProtected-")}
@@ -1044,12 +1044,13 @@ LICENSE_ONLY_RE = re.compile(r"license_?(usage|fees?)", re.IGNORECASE)
 # requests, every request counts at $0.60 per million, its price before and after that date, and premium requests
 # (Bot Control, Fraud Control) $5 per million more, AWS's rate from that date; web ACLs, rules, rule groups, capacity
 # and body-inspection surcharges, CAPTCHA, Challenge, subscriptions and, from 2027, protected-resource hours are left
-# out. Capacity tiers above 1,500 WCU are priced as surcharges ($0.20 per million per 500 WCU), so taken as charges on
-# requests already counted in Tier0 or Tier1. The feature is named awswaf:requests, so it pools only with files
-# valued the same way.
+# out. Each request is metered once, under the tier of its web ACL's capacity (Tier0, Tier1, or Tier2 and up above
+# 1,500 WCU), plain or, since 2026 for Shield-protected resources, Capped: every tier counts at the base rate, the
+# capacity surcharge being left out. The feature is named awswaf:requests, so it pools only with files valued the
+# same way.
 WAF_SERVICE, WAF_REQUESTS_FEATURE, WAF_BASES = "awswaf", "awswaf:requests", ("list", "requests")
 WAF_REQUEST_USD, WAF_PREMIUM_USD = 0.60e-6, 5.00e-6
-WAF_BASE_REQUEST_RE = re.compile(r"(?:^|-)(?:Capped-)?Request(?:V2-Tier[01])?$")
+WAF_BASE_REQUEST_RE = re.compile(r"(?:^|-)(?:Capped-)?Request(?:V2-Tier\d+(?:-\d+WCU)?)?$")
 WAF_PREMIUM_REQUEST_RE = re.compile(r"AMR-(?:BotControl|FraudControl|ATP|ACFP)[A-Za-z-]*-Request$")
 
 
@@ -1230,7 +1231,7 @@ def waf_log(parts: list) -> None:
         total, out = sum(w["list_total"] for w in parts), sum(w["list_left_out"] for w in parts)
         log.info("AWS WAF on its requests, as %s: %.2f billion requests and %.2f billion premium requests a month, at "
                  "$%.2f and $%.2f more per million; left out, %.1f%% of its Price List value (web ACLs, rules, "
-                 "capacity, subscriptions)", WAF_REQUESTS_FEATURE, req / months / 1e9, prem / months / 1e9,
+                 "capacity surcharges, subscriptions)", WAF_REQUESTS_FEATURE, req / months / 1e9, prem / months / 1e9,
                  WAF_REQUEST_USD * 1e6, WAF_PREMIUM_USD * 1e6, 100 * out / total if total > 0 else 0.0)
 
 

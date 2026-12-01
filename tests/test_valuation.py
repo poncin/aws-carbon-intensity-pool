@@ -47,10 +47,12 @@ def test_license_free_usage_takes_aws_public_cost_and_licensed_usage_the_price_l
 
 
 def test_rds_instance_hours_are_licensed_storage_is_not():
-    rds = part([("USE2-InstanceUsage:db.m5.xl", 730, 1500.0), ("USE2-RDS:GP3-Storage", 1000, 115.0)])
-    prices = {("AmazonRDS", "USE2-InstanceUsage:db.m5.xl"): 0.342, ("AmazonRDS", "USE2-RDS:GP3-Storage"): 0.1}
-    rows, _ = m.value_usage(rds, "AmazonRDS", prices, np.array([730 * 2.04, 115.0]))  # SQL Server Enterprise hours
-    assert rows["spend_usd"].sum() == pytest.approx(730 * 0.342 + 115.0)
+    rds = part([("USE2-InstanceUsage:db.m5.xl", 730, 1500.0), ("USE2-RDS:GP3-Storage", 1000, 115.0),
+                ("EUW3-MirrorUsage:db.r6i.xl", 730, 1800.0)])  # SQL Server Multi-AZ standby, by mirroring
+    prices = {("AmazonRDS", "USE2-InstanceUsage:db.m5.xl"): 0.342, ("AmazonRDS", "USE2-RDS:GP3-Storage"): 0.1,
+              ("AmazonRDS", "EUW3-MirrorUsage:db.r6i.xl"): 1.07}
+    rows, _ = m.value_usage(rds, "AmazonRDS", prices, np.array([730 * 2.04, 115.0, 730 * 2.43]))  # SQL Server hours
+    assert rows["spend_usd"].sum() == pytest.approx(730 * 0.342 + 115.0 + 730 * 1.07)
 
 
 def test_without_aws_public_cost_nothing_changes():
@@ -137,8 +139,9 @@ def test_waf_on_requests_counts_each_request_once_and_leaves_configuration_out()
     prices = {("awswaf", "EU-ShieldProtected-RuleV2"): 0.00137, ("awswaf", "EU-ShieldProtected-WebACLV2"): 0.00685}
     rows, info = m.value_usage(waf, "awswaf", prices, waf_basis="requests")
     assert set(rows["service"]) == {"awswaf:requests"} and set(rows["bucket"]) == {"Other"}
-    assert rows["spend_usd"].sum() == pytest.approx((2e9 + 1e9 + 3e8) * 0.60e-6 + 1e9 * 5e-6)  # no capacity tiers
-    assert info["waf"]["requests"] == pytest.approx(3.3e9) and info["waf"]["premium"] == pytest.approx(1e9)
+    # each request once, in its capacity tier too, at the base rate; no body-inspection surcharge
+    assert rows["spend_usd"].sum() == pytest.approx((2e9 + 1e9 + 5e8 + 3e8) * 0.60e-6 + 1e9 * 5e-6)
+    assert info["waf"]["requests"] == pytest.approx(3.8e9) and info["waf"]["premium"] == pytest.approx(1e9)
     assert info["waf"]["list_left_out"] == pytest.approx(7300 * 0.00137 + 730 * 0.00685)
     rows, _ = m.value_usage(waf, "awswaf", prices)  # the default: at list price, as awswaf
     assert set(rows["service"]) == {"awswaf"}
