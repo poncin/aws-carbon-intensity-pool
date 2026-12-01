@@ -75,6 +75,9 @@ def test_estimate_lines_are_valued_as_the_pull_values_usage(tmp_path):
     assert by[("global", "AmazonCloudFront")] == pytest.approx(85.0)
     assert not out["service"].str.contains("License").any()  # left out with the invalid line
     assert set(out["item"]) >= {"web", "dr", "web EUW3-BoxUsage:m7i.xlarge"}
+    cost = out.groupby(["region", "service"], dropna=False)["estimate_usd"].sum()  # the estimate's own cost, line by line
+    assert cost[("eu-west-3", "AmazonRDS")] == pytest.approx(520.0) and cost[("eu-west-3", "AmazonEC2:ebs")] == pytest.approx(18.56)
+    assert inst["estimate_usd"].tolist() == [400.0]
 
 
 def test_discounted_rates_keep_the_price_list(tmp_path):

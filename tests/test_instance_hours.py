@@ -366,3 +366,14 @@ def test_amortization_shows_scope_1_3_falling_on_old_hardware_only(tmp_path):
     assert table[("AmazonEC2:highmem", "1+3")] == pytest.approx(1, abs=0.1)
     assert table[("AmazonEC2:highmem", "2")] == pytest.approx(1, abs=0.1)
     assert "2024H1" in report and "2025H2" in report and "[" in report
+
+
+def test_hpc_sizes_count_as_the_whole_host():
+    uts = ["EUW3-BoxUsage:hpc7a.12xlarge", "EUW3-BoxUsage:hpc7a.96xlarge", "EUW3-BoxUsage:hpc8a.24xlarge",
+           "EUW3-BoxUsage:hpc8a.48xlarge", "EUW3-BoxUsage:m7i.xlarge"]
+    f = m.normalized_hour_factors(uts, lambda u: 8.64 if "hpc" in u else 0.2352)
+    assert list(f) == [768.0, 768.0, 384.0, 384.0, 8.0]  # hpc8a: its largest size seen stands for the host
+    assert m.instance_factor("hpc7g", "4xlarge") == 128.0 and m.instance_factor("m7i", "4xlarge") == 32.0
+    # priced by size instead, an HPC size counts as its size
+    f = m.normalized_hour_factors(uts[:2], lambda u: 1.08 if "12xlarge" in u else 8.64)
+    assert list(f) == [96.0, 768.0]

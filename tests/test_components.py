@@ -110,6 +110,9 @@ def test_usage_types_map_to_components():
         ("AmazonEC2", "EU-BoxUsage:t3.medium"): "compute-burst",
         ("AmazonEC2", "EU-CPUCredits:t3"): "compute-burst",
         ("AmazonEC2", "EU-BoxUsage:c5.2xlarge"): "compute-c",
+        ("AmazonEC2", "EUW3-BoxUsage:hpc7a.96xlarge"): "compute-hpc",
+        ("AmazonEC2", "EU-BoxUsage:hpc7g.4xlarge"): "compute-hpc",
+        ("AmazonEC2", "USE2-BoxUsage:hpc6id.32xlarge"): "compute-hpc",
         ("AmazonEC2", "EU-UnusedBox:r5.large"): "compute-r",
         ("AmazonEC2", "EU-DedicatedUsage:z1d.large"): "compute-r",
         ("AmazonEC2", "EU-BoxUsage:i4i.xlarge"): "compute-storage",
@@ -203,6 +206,7 @@ def test_fit_predict_export_with_components(data, tmp_path):
     kg = lambda f: alpha(f) * grp["beta"][feats.index(f)]  # each copy takes its own bucket's multiplier
     assert est.loc["AmazonEC2:ebs", "scope2_lbm_kg"] == pytest.approx(
         1000 * (kg("AmazonEC2:ebs") + kg("AmazonEC2:ebs@Other")))  # both buckets counted
+    assert est.loc["AmazonEC2:ebs", "source"] == "own"  # its own coefficients, one per bucket, not an average
     mix = model["service_mix"]["AmazonEC2"]
     whole = sum(sh * sum(kg(f) for f in feats if m.feature_base(f) == c) for c, sh in mix.items())
     assert est.loc["AmazonEC2", "scope2_lbm_kg"] == pytest.approx(whole * 1000)
@@ -389,3 +393,11 @@ def test_bedrock_in_a_region_without_its_own_coefficient_spans_the_known_ones(tm
     unseen = est.loc["us-east-1"]  # half the spend in each: the average, with a band spanning both
     assert unseen["total_kg"] == pytest.approx(18000, rel=0.15)
     assert unseen["total_kg_p5"] < 2000 and unseen["total_kg_p95"] > 30000
+
+
+def test_thin_hpc_stays_out_of_general_purpose(data):
+    carbon, spend = data
+    extra = spend[spend["component"] == "compute"].head(3)
+    ds = m.prepare(carbon, pd.concat([spend, extra.assign(component="compute-hpc")]), m.Settings(bootstrap=0))
+    assert "AmazonEC2:compute-hpc" not in ds.features  # a few rows
+    assert ds.component_feature["AmazonEC2:compute-hpc"] == "AmazonEC2:other-instances"  # not AmazonEC2:compute

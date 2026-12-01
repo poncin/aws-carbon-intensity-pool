@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.17"
+SCRIPT_VERSION = "0.3.19"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -129,6 +129,7 @@ SERVICE_COMPONENTS = {
         ("accelerated", r":(p|gr?|inf|trn|dl|f|vt)\d"),
         ("highmem", r":(u-|u\d|x\d)"),
         # instances by family: the price per normalized instance-hour differs between them
+        ("compute-hpc", r":hpc\d"),  # HPC: every size of a family is the whole host, at one price
         ("compute-graviton", r":[a-z]+\d+g[a-z]*\."),
         ("compute-burst", r":t\d"),
         ("compute-c", r":c\d"),
@@ -158,6 +159,10 @@ _COMPONENT_RES = {s: [(c, re.compile(rx)) for c, rx in rules] for s, rules in SE
 INSTANCE_HOURS_RE = re.compile(r"^(?P<pre>[A-Z0-9]+-)?(?:BoxUsage|SpotUsage|DedicatedUsage|UnusedBox|UnusedDed)"
                                r":(?P<family>[a-z0-9-]+)\.(?P<size>[a-z0-9-]+)$")
 SIZE_FACTORS = {"nano": 0.25, "micro": 0.5, "small": 1.0, "medium": 2.0, "large": 4.0, "xlarge": 8.0}
+# HPC families' smaller sizes are the whole host with cores turned off (memory and network unchanged), sold at or
+# near the host's price: in the pull each size counts by its price against the family's largest size, and without
+# prices (predict) as the host's size, so an hpc7a.12xlarge hour is the 768 normalized hours of the host it occupies
+HPC_HOST_SIZES = {"hpc6a": "48xlarge", "hpc6id": "32xlarge", "hpc7g": "16xlarge", "hpc7a": "96xlarge"}
 HOST_USAGE_RE = re.compile(r"^(?:[A-Z0-9]+-)?HostUsage:(?P<family>[a-z0-9-]+)$")
 # Instance families built for Xen-era hardware: those not on AWS's list of instances built on the Nitro System
 # (docs.aws.amazon.com/ec2/latest/instancetypes/ec2-nitro-instances.html). A closed list: no new family is Xen-based.
@@ -331,6 +336,12 @@ def size_factor(size: str) -> float | None:
     return 8.0 * int(mt.group(1)) if mt else None
 
 
+def instance_factor(family: str, size: str) -> float | None:
+    """Normalized hours of one hour of an instance: its size's factor, or for an HPC family the whole host's."""
+    host = HPC_HOST_SIZES.get(str(family))
+    return size_factor(host) if host else size_factor(size)
+
+
 def normalized_hour_factors(usage_types, price_of) -> np.ndarray:
     """Normalized instance-hours per unit (hour) of each usage type; NaN for usage that is not instance-hours.
 
@@ -340,11 +351,24 @@ def normalized_hour_factors(usage_types, price_of) -> np.ndarray:
     """
     out = np.full(len(usage_types), np.nan)
     per_hour, metal = {}, []
+    # HPC: each size's factor from its price against the family's largest size seen, so a size sold at the host's
+    # price counts as the host; without prices, the host's size (HPC_HOST_SIZES) or the largest size seen
+    hpc_top = {}
+    for u in usage_types:
+        mt = INSTANCE_HOURS_RE.match(str(u))
+        if mt and mt["family"].startswith("hpc") and size_factor(mt["size"]):
+            k = (mt["pre"] or "", mt["family"])
+            if size_factor(mt["size"]) > hpc_top.get(k, (0.0, None))[0]:
+                hpc_top[k] = (size_factor(mt["size"]), price_of(u))
     for i, u in enumerate(usage_types):
         mt = INSTANCE_HOURS_RE.match(str(u))
         if not mt:
             continue
-        key, f = (mt["pre"] or "", mt["family"]), size_factor(mt["size"])
+        key, f = (mt["pre"] or "", mt["family"]), instance_factor(mt["family"], mt["size"])
+        if f is not None and key in hpc_top:
+            top_f, top_p = hpc_top[key]
+            p = price_of(u)
+            f = top_f * p / top_p if p and top_p else (f if mt["family"] in HPC_HOST_SIZES else top_f)
         if f is None:
             metal.append((i, key, u))
             continue
@@ -1719,7 +1743,8 @@ def ec2_usage_detail(data_dir: Path, accounts) -> str:
     usage["account_id"] = usage["account_id"].str.zfill(12)
     inst = usage["usage_type"].map(lambda u: bool(INSTANCE_HOURS_RE.match(u) or HOST_USAGE_RE.match(u)))
     usage = usage[inst.to_numpy(bool)].copy()
-    sizes = usage["usage_type"].map(lambda u: size_factor(INSTANCE_HOURS_RE.match(u)["size"])
+    sizes = usage["usage_type"].map(lambda u: instance_factor(INSTANCE_HOURS_RE.match(u)["family"],
+                                                              INSTANCE_HOURS_RE.match(u)["size"])
                                     if INSTANCE_HOURS_RE.match(u) else None)
     usage["normalized"] = usage["quantity"].astype(float) * pd.to_numeric(sizes, errors="coerce").fillna(0.0)
     lines = ["\n4. EC2 of the chosen accounts, from the saved pull: carbon by Region and month, instance usage types "
@@ -2231,7 +2256,7 @@ def _family_components(spend: pd.DataFrame, cfg: Settings) -> pd.Categorical:
 
 
 INSTANCE_COMPONENTS = ("compute", "compute-graviton", "compute-burst", "compute-c", "compute-r", "compute-storage",
-                       "accelerated", "highmem")
+                       "compute-hpc", "accelerated", "highmem")
 OTHER_INSTANCES = "other-instances"  # thin high-memory or accelerated parts, kept out of "other"
 
 
@@ -2415,7 +2440,8 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
         instance = pairs["component"].map(is_instance_component).to_numpy(bool)
         into = np.where(pairs["component"].str.contains(r"-xen(?:-|$)"), ":xen",  # Xen-era hardware stays apart
                         np.where(pairs["component"].str.contains(r"-pg(?:-|$)"), ":pg",  # and so do moved families
-                                 np.where(pairs["component"].str.startswith("compute-"), ":compute",
+                                 np.where(pairs["component"].str.startswith("compute-")
+                                          & ~pairs["component"].str.startswith("compute-hpc"), ":compute",
                                           np.where(instance, f":{OTHER_INSTANCES}", ":other"))))
         pairs.loc[small, "feature"] = pairs.loc[small, "service"] + into[small.to_numpy()]
         for svc, grp in pairs[split].groupby("service"):
@@ -4092,7 +4118,7 @@ def estimate_project(session, estimate_id: str, model: dict, cache_path: Path | 
     for r in df[hours].itertuples(index=False):
         mt = INSTANCE_HOURS_RE.match(r.usage_type)
         lines.append({"region": r.region, "service": "", "instance": f"{mt['family']}.{mt['size']}",
-                      "monthly_hours": r.quantity, "monthly_spend_usd": np.nan,
+                      "monthly_hours": r.quantity, "monthly_spend_usd": np.nan, "estimate_usd": r.cost,
                       "item": " ".join(x for x in (r.group, r.usage_type) if x)})
     rest = df[~hours]
     prices = public_prices(session, {svc: set(g["usage_type"]) for svc, g in df.groupby("service")},
@@ -4117,6 +4143,14 @@ def estimate_project(session, estimate_id: str, model: dict, cache_path: Path | 
                  ", ".join(f"{k} {r.cost / r.price_list_usd:.0%}" for k, r in by.iterrows()))
     month, basis = date.today().strftime("%Y-%m"), model.get("waf_basis", "list")
     listed = total = 0.0
+
+    def feature_of(svc, ut):  # the project line a usage line's cost belongs to
+        if svc == WAF_SERVICE and basis == "requests":
+            return WAF_REQUESTS_FEATURE
+        comp = component_of(svc, ut)
+        return known_service(model, f"{svc}:{comp}" if comp else svc)
+    cost_of = rest.assign(feature=[feature_of(sv, u) for sv, u in zip(rest["service"], rest["usage_type"])]).groupby(
+        ["group", "region", "feature"])["cost"].sum().to_dict() if len(rest) else {}
     for (group, svc), g in rest.groupby(["group", "service"], sort=True):
         part = pd.DataFrame({"month": month, "account_id": "000000000000", "region": pd.Categorical(g["region"]),
                              "usage_type": pd.Categorical(g["usage_type"]), "quantity": g["quantity"].to_numpy(float),
@@ -4131,6 +4165,7 @@ def estimate_project(session, estimate_id: str, model: dict, cache_path: Path | 
             if usd:
                 feature = known_service(model, f"{service}:{comp}" if comp else str(service))
                 lines.append({"region": region, "service": feature, "monthly_spend_usd": float(usd),
+                              "estimate_usd": float(cost_of.get((group, region, feature), np.nan)),
                               "item": group or str(service)})
     if total and listed < 0.95 * total:
         log.warning("%.0f%% of the estimate's other usage has no public price and keeps the estimate's cost%s",
@@ -4230,7 +4265,7 @@ def instance_line(model: dict, region: str, instance: str, hours: float, year: i
     hardware takes its component's "-pg" part from the year after its wave, or the model's other moved parts.
     """
     mt = re.fullmatch(r"(?P<family>[a-z0-9-]+)\.(?P<size>[a-z0-9-]+)", instance)
-    factor = size_factor(mt["size"]) if mt else None
+    factor = instance_factor(mt["family"], mt["size"]) if mt else None
     if factor is None or not np.isfinite(hours):
         raise SystemExit(f"Instance '{instance}': give an instance type with a numbered size (m5.24xlarge rather "
                          "than m5.metal) and monthly_hours")
@@ -4355,6 +4390,8 @@ def predict_project(model: dict, project: pd.DataFrame, year: int | None = None,
         row = {"region": region, "service": service, "monthly_spend_usd": spend}
         if _text(line.get("item")).strip():  # the estimate row it comes from
             row["item"] = _text(line.get("item")).strip()
+        if "estimate_usd" in line and pd.notna(line.get("estimate_usd")):  # what the Pricing Calculator puts on it
+            row["estimate_usd"] = float(line["estimate_usd"])
         if instance:
             row["instance"], row["monthly_hours"] = instance, hours
         if priced_as:
@@ -4437,7 +4474,7 @@ def predict_project(model: dict, project: pd.DataFrame, year: int | None = None,
                     add(f, weight * share * p["beta"][j], dw * share * np.array([d[j] for d in p["beta_draws"]], float),
                         regionless.get(f))
                     line_features.add(f)
-                    sources.add("own" if f != LONG_TAIL and len(used) == 1 else ("long tail" if f == LONG_TAIL else "bucket average"))
+                    sources.add("long tail" if f == LONG_TAIL else ("own" if own else "bucket average"))
                 for s in extra:
                     q = pooled[s]
                     add(s, weight * q["beta"], dw * q["beta"] * np.exp(rng.normal(0, q["log_sd"], nd)),
@@ -4481,6 +4518,8 @@ def predict_project(model: dict, project: pd.DataFrame, year: int | None = None,
     bands = np.array([np.percentile(d, [5, 95]) if d is not None else (np.nan, np.nan) for d in out["_draws"]], float)
     out["total_kg_p5"], out["total_kg_p95"] = bands[:, 0], bands[:, 1]
     total = {"region": "TOTAL", "service": "", "monthly_spend_usd": out["monthly_spend_usd"].sum(), "source": ""}
+    if "estimate_usd" in out:
+        total["estimate_usd"] = out["estimate_usd"].sum()
     for col in [c for c in out.columns if c.endswith("_kg")]:
         total[col] = out[col].sum()
     draws = [d for d in out["_draws"] if d is not None]
