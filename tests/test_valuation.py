@@ -123,3 +123,31 @@ def test_shield_protected_waf_keeps_the_standard_waf_price(caplog):
     with caplog.at_level("INFO"):
         m.public_coverage([info["coverage"]], "AWS")
     assert "missing" not in caplog.text
+
+
+WAF_ROWS = [("EU-ShieldProtected-RuleV2", 7300, 0.0), ("EU-ShieldProtected-WebACLV2", 730, 0.0),
+            ("EU-ShieldProtected-RequestV2-Tier1", 2e9, 0.0), ("EU-ShieldProtected-Capped-RequestV2-Tier0", 1e9, 0.0),
+            ("EU-ShieldProtected-RequestV2-Tier3-2500WCU", 5e8, 200.0), ("EU-RequestV2-Tier1", 3e8, 180.0),
+            ("EU-ShieldProtected-AMR-BotControl-Request", 1e9, 1000.0), ("EU-AMR-BotControl", 730, 10.0),
+            ("EU-RequestV2-32KB", 1e6, 0.3)]
+
+
+def test_waf_on_requests_counts_each_request_once_and_leaves_configuration_out():
+    waf = part(WAF_ROWS)
+    prices = {("awswaf", "EU-ShieldProtected-RuleV2"): 0.00137, ("awswaf", "EU-ShieldProtected-WebACLV2"): 0.00685}
+    rows, info = m.value_usage(waf, "awswaf", prices, waf_basis="requests")
+    assert set(rows["service"]) == {"awswaf:requests"} and set(rows["bucket"]) == {"Other"}
+    assert rows["spend_usd"].sum() == pytest.approx((2e9 + 1e9 + 3e8) * 0.60e-6 + 1e9 * 5e-6)  # no capacity tiers
+    assert info["waf"]["requests"] == pytest.approx(3.3e9) and info["waf"]["premium"] == pytest.approx(1e9)
+    assert info["waf"]["list_left_out"] == pytest.approx(7300 * 0.00137 + 730 * 0.00685)
+    rows, _ = m.value_usage(waf, "awswaf", prices)  # the default: at list price, as awswaf
+    assert set(rows["service"]) == {"awswaf"}
+
+
+def test_a_model_on_waf_requests_refuses_a_list_price_waf_line():
+    model = {"waf_basis": "requests", "features": [], "regions": [], "groups": {}, "settings": {}}
+    with pytest.raises(SystemExit, match="awswaf:requests"):
+        m.predict_project(model, pd.DataFrame({"region": ["eu-west-1"], "service": ["awswaf"], "monthly_spend_usd": [100.0]}))
+    with pytest.raises(SystemExit, match="list price"):
+        m.predict_project({**model, "waf_basis": "list"},
+                          pd.DataFrame({"region": ["eu-west-1"], "service": ["awswaf:requests"], "monthly_spend_usd": [10.0]}))

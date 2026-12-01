@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.12"
+SCRIPT_VERSION = "0.3.13"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -1039,12 +1039,57 @@ PRICE_LIST_USAGE = {"AmazonEC2": re.compile(r"(BoxUsage|SpotUsage|DedicatedUsage
 # SQLServerLicenseUsage): no carbon, so left out, as licenses included in instance hours are priced out.
 LICENSE_ONLY_RE = re.compile(r"license_?(usage|fees?)", re.IGNORECASE)
 
+# AWS WAF on its requests (pull --waf requests). At list price, WAF is mostly web ACL and rule fees by the hour, a
+# count of configuration rather than of the inspection work, and AWS removes those fees on February 1, 2027. On
+# requests, every request counts at $0.60 per million, its price before and after that date, and premium requests
+# (Bot Control, Fraud Control) $5 per million more, AWS's rate from that date; web ACLs, rules, rule groups, capacity
+# and body-inspection surcharges, CAPTCHA, Challenge, subscriptions and, from 2027, protected-resource hours are left
+# out. Capacity tiers above 1,500 WCU are priced as surcharges ($0.20 per million per 500 WCU), so taken as charges on
+# requests already counted in Tier0 or Tier1. The feature is named awswaf:requests, so it pools only with files
+# valued the same way.
+WAF_SERVICE, WAF_REQUESTS_FEATURE, WAF_BASES = "awswaf", "awswaf:requests", ("list", "requests")
+WAF_REQUEST_USD, WAF_PREMIUM_USD = 0.60e-6, 5.00e-6
+WAF_BASE_REQUEST_RE = re.compile(r"(?:^|-)(?:Capped-)?Request(?:V2-Tier[01])?$")
+WAF_PREMIUM_REQUEST_RE = re.compile(r"AMR-(?:BotControl|FraudControl|ATP|ACFP)[A-Za-z-]*-Request$")
+
+
+def waf_request_price(usage_type) -> float:
+    """USD per request of a WAF usage type on the request basis; 0 for what that basis leaves out."""
+    u = str(usage_type)
+    if "AMR-" in u:
+        return WAF_PREMIUM_USD if WAF_PREMIUM_REQUEST_RE.search(u) else 0.0
+    return WAF_REQUEST_USD if WAF_BASE_REQUEST_RE.search(u) else 0.0
+
 SPEND_COLUMNS = ["month", "account_id", "region", "service", "component", "family", "bucket", "spend_usd", "price_basis",
                  "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
 SPEND_SUMS = ["spend_usd", "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
 
 
-def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tuple:
+def _waf_on_requests(part: pd.DataFrame, prices: dict) -> tuple:
+    """WAF usage rows valued on their requests (see WAF_REQUEST_USD), as the feature awswaf:requests."""
+    uts, codes = part["usage_type"].cat.categories, part["usage_type"].cat.codes.to_numpy()
+    rate = np.array([waf_request_price(u) for u in uts], float)
+    listed = np.array([prices.get((WAF_SERVICE, u)) or np.nan for u in uts], float)[codes] * part["quantity"].to_numpy(float)
+    keep = rate[codes] > 0
+    premium = np.array([rate_u == WAF_PREMIUM_USD for rate_u in rate], bool)[codes]
+    qty = part["quantity"].to_numpy(float)
+    waf = {"months": set(part["month"].astype(str)), "requests": float(qty[keep & ~premium].sum()),
+           "premium": float(qty[keep & premium].sum()), "list_total": float(np.nansum(listed)),
+           "list_left_out": float(np.nansum(listed[~keep]))}
+    kept = part[keep].reset_index(drop=True)
+    if kept.empty:
+        return pd.DataFrame(columns=SPEND_COLUMNS), {
+            "total": 0.0, "listed": 0.0, "billed": 0.0, "gaps": None, "compare": None, "coverage": None,
+            "from_list": 0.0, "from_public": 0.0, "license_only": None, "waf": waf}
+    kept["usage_type"] = kept["usage_type"].cat.remove_unused_categories()
+    agg, info = value_usage(kept, WAF_SERVICE, {(WAF_SERVICE, u): waf_request_price(u)
+                                                for u in kept["usage_type"].cat.categories})
+    agg["service"] = WAF_REQUESTS_FEATURE
+    info["waf"] = waf
+    return agg, info
+
+
+def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None, waf_basis: str = "list") -> tuple:
     """One service's usage rows -> its spend.csv rows, and figures for the pull's log. Shared by the Cost Explorer
     and FOCUS sources, so both value usage alike.
 
@@ -1057,11 +1102,14 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
       usage type (load balancer kinds, EFS reads and writes) would undervalue it, else at the Price List price;
     - usage the Price List cannot price at AWS's public on-demand cost, else at its billed cost;
     - licenses billed as usage of their own (LICENSE_ONLY_RE on the service or usage type) are left out, listed in
-      info["license_only"].
+      info["license_only"];
+    - with waf_basis "requests", AWS WAF is valued on its requests instead (WAF_REQUEST_USD), as awswaf:requests.
     Instance usage of EC2 is also counted in normalized instance-hours. Rows are summed by month, account, Region,
     component and family. info["compare"] holds, per usage type, the Price List valuation next to AWS's public cost
     for the same rows, and which of the two the rows were valued at.
     """
+    if svc == WAF_SERVICE and waf_basis == "requests":
+        return _waf_on_requests(part, prices)
     uts, codes = part["usage_type"].cat.categories, part["usage_type"].cat.codes.to_numpy()
     only = (np.ones(len(part), bool) if LICENSE_ONLY_RE.search(svc) else
             np.array([bool(LICENSE_ONLY_RE.search(str(u))) for u in uts], bool)[codes] if len(uts) else
@@ -1175,6 +1223,17 @@ def license_only_log(parts: list) -> None:
             f"{a}/{b}" for a, b in zip(lic["service"].head(8), lic["usage_type"].head(8))))
 
 
+def waf_log(parts: list) -> None:
+    if parts:
+        months = len(set().union(*(w["months"] for w in parts))) or 1
+        req, prem = sum(w["requests"] for w in parts), sum(w["premium"] for w in parts)
+        total, out = sum(w["list_total"] for w in parts), sum(w["list_left_out"] for w in parts)
+        log.info("AWS WAF on its requests, as %s: %.2f billion requests and %.2f billion premium requests a month, at "
+                 "$%.2f and $%.2f more per million; left out, %.1f%% of its Price List value (web ACLs, rules, "
+                 "capacity, subscriptions)", WAF_REQUESTS_FEATURE, req / months / 1e9, prem / months / 1e9,
+                 WAF_REQUEST_USD * 1e6, WAF_PREMIUM_USD * 1e6, 100 * out / total if total > 0 else 0.0)
+
+
 PUBLIC_COVERAGE_DROP = 0.10  # a month this far below the median coverage is reported
 
 
@@ -1209,7 +1268,7 @@ def public_coverage(parts: list, reference: str) -> pd.Series | None:
 def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
                   checkpoint_dir: Path | None = None, workers: int = 4, fresh: bool = False,
                   unpriced_path: Path | None = None, spend_path: Path | None = None,
-                  marketplace: bool = True) -> pd.DataFrame | None:
+                  marketplace: bool = True, waf_basis: str = "list") -> pd.DataFrame | None:
     """Usage quantities from Cost Explorer, valued at public on-demand prices.
 
     Covers on-demand, Savings Plan and Reserved Instance covered usage alike, so discounts and
@@ -1356,7 +1415,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             if stale.exists():
                 stale.unlink()
         pd.DataFrame(columns=out_cols).to_csv(tmp_path, index=False, compression=gz)
-    outs, gap_parts, compare_parts, cover_parts, license_parts = [], [], [], [], []
+    outs, gap_parts, compare_parts, cover_parts, license_parts, waf_parts = [], [], [], [], [], []
     mixes, other_spend, hour_mix = {}, {}, {}
     total = listed = billed_total = from_public = 0.0
     for name in services:
@@ -1365,7 +1424,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             continue
         svc = code_of[name] or name
         pub = part["public_usd"].to_numpy(float)
-        agg, info = value_usage(part, svc, prices, np.where(pub > 0, pub, np.nan))
+        agg, info = value_usage(part, svc, prices, np.where(pub > 0, pub, np.nan), waf_basis)
         del part
         total, listed, billed_total = total + info["total"], listed + info["listed"], billed_total + info["billed"]
         from_public += info["from_list"]
@@ -1377,6 +1436,8 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             cover_parts.append(info["coverage"])
         if info["license_only"] is not None:
             license_parts.append(info["license_only"])
+        if info.get("waf"):
+            waf_parts.append(info["waf"])
         if agg.empty:
             continue
         if svc in SERVICE_COMPONENTS:
@@ -1387,7 +1448,8 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
                     acc = hour_mix.setdefault(str(c), [0.0, 0.0])
                     acc[0], acc[1] = acc[0] + float(h), acc[1] + float(v)
         elif agg["bucket"].iat[0] == "Other":
-            other_spend[svc] = other_spend.get(svc, 0.0) + float(agg["spend_usd"].sum())
+            key = str(agg["service"].iat[0])
+            other_spend[key] = other_spend.get(key, 0.0) + float(agg["spend_usd"].sum())
         if tmp_path:
             agg[out_cols].to_csv(tmp_path, mode="a", header=False, index=False, compression=gz)
         else:
@@ -1424,6 +1486,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
         log.info("Usage the Price List cannot price, at Cost Explorer's public on-demand cost instead of billed: $%s",
                  f"{from_public:,.0f}")
     license_only_log(license_parts)
+    waf_log(waf_parts)
     public_coverage(cover_parts, "Cost Explorer's public on-demand cost")
     pricing_check(compare_parts, unpriced_path.with_name(PRICING_CHECK_FILE) if unpriced_path else None,
                   "Cost Explorer's public on-demand cost")
@@ -1798,7 +1861,7 @@ def _focus_schema(table, run) -> set:
     return {str(x).lower() for x in run(f"SELECT * FROM {table} LIMIT 1").columns}
 
 
-def focus_spend(df: pd.DataFrame, prices_for=None) -> tuple:
+def focus_spend(df: pd.DataFrame, prices_for=None, waf_basis: str = "list") -> tuple:
     """FOCUS query rows -> (spend.csv rows, totals for check), valued as the Cost Explorer source values them.
 
     AWS-billed usage goes through value_usage, service by service: at the Price List's lowest public price of its
@@ -1824,14 +1887,16 @@ def focus_spend(df: pd.DataFrame, prices_for=None) -> tuple:
         log.info("AWS Marketplace products left out: %s", ", ".join(f"{n} ${v:,.0f}" for n, v in dropped.items()))
     aws = df[~mkt & ~nocarbon]
     prices = prices_for({svc: set(g["usage_type"]) - {""} for svc, g in aws.groupby("service")}) if prices_for else {}
-    outs, gaps, compare, cover, licenses, total, listed = [], [], [], [], [], 0.0, 0.0
+    outs, gaps, compare, cover, licenses, wafs, total, listed = [], [], [], [], [], [], 0.0, 0.0
     for svc, g in aws.groupby("service", sort=True):
         part = pd.DataFrame({"month": g["month"].to_numpy(), "account_id": g["account_id"].to_numpy(),
                              "region": pd.Categorical(g["region"].to_numpy()),
                              "usage_type": pd.Categorical(g["usage_type"].to_numpy()),
                              "quantity": g["quantity"].to_numpy(float), "billed_usd": g["billed_usd"].to_numpy(float)})
         lst = np.where(g["has_list"].to_numpy() > 0, g["list_usd"].to_numpy(float), np.nan)
-        agg, info = value_usage(part, svc, prices, lst)
+        agg, info = value_usage(part, svc, prices, lst, waf_basis)
+        if info.get("waf"):
+            wafs.append(info["waf"])
         if len(agg):
             outs.append(agg)
         if info["license_only"] is not None:
@@ -1844,6 +1909,7 @@ def focus_spend(df: pd.DataFrame, prices_for=None) -> tuple:
         if info["coverage"] is not None:
             cover.append(info["coverage"])
     license_only_log(licenses)
+    waf_log(wafs)
     if prices:
         public_coverage(cover, "FOCUS ListCost")
         pricing_check(compare, None, "FOCUS ListCost")
@@ -1874,7 +1940,7 @@ def focus_spend(df: pd.DataFrame, prices_for=None) -> tuple:
 
 
 def pull_spend_focus(table, start, end, engine="databricks", extra_where=None, session=None, athena=None,
-                     usage_type="auto", cache_path=None) -> tuple:
+                     usage_type="auto", cache_path=None, waf_basis="list") -> tuple:
     """EXPERIMENTAL. Spend from a FOCUS table in Databricks or Athena, valued as the Cost Explorer source values it:
     (spend.csv rows, monthly billed totals by service for check). usage_type: "auto" (x_UsageType when the table
     has it), a column name or SQL expression, or "none"."""
@@ -1913,7 +1979,7 @@ def pull_spend_focus(table, start, end, engine="databricks", extra_where=None, s
         prices_for = lambda wanted: public_prices(session, wanted, {k: [k] for k in wanted}, cache_path)
     elif usage_type is not None:
         log.warning("No AWS session for the Price List: usage valued at ListCost, licenses included")
-    return focus_spend(df, prices_for)
+    return focus_spend(df, prices_for, waf_basis)
 
 
 # ---------------------------------------------------------------------------
@@ -2248,6 +2314,10 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
     """
     carbon = carbon[[c for c in carbon.columns if c in CARBON_TEXT + ["model_version"] + CARBON_COLS]].copy()
     spend = spend[[c for c in spend.columns if c in SPEND_TEXT + ["spend_usd", "normalized_hours", "normalized_hours_usd"]]].copy()
+    services = set(spend["service"].astype(str).unique())
+    waf_basis = "requests" if WAF_REQUESTS_FEATURE in services else "list"
+    if waf_basis == "requests" and WAF_SERVICE in services:
+        raise SystemExit("spend.csv values AWS WAF both at list price and on its requests: rebuild it with one --waf")
     for df in (carbon, spend):
         df["account_id"] = _cat(df["account_id"], lambda a: _text(a).strip().zfill(12))
         df["region"] = _cat(df["region"], norm_region)
@@ -2494,7 +2564,8 @@ def prepare(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, keep_servi
 
     # Rows kept: enough spend, and an account-month AWS reports carbon for; X is built for those only
     row_total = np.bincount(row_of, weights=usd, minlength=len(ukey))
-    info = {"rows_with_spend": int(len(ukey)), "list_price_share": round(list_share, 4), "ec2_spend_in_hours": hours_share}
+    info = {"rows_with_spend": int(len(ukey)), "list_price_share": round(list_share, 4), "ec2_spend_in_hours": hours_share,
+            "waf_basis": waf_basis}
     keep_rows = row_total >= cfg.min_spend
     info["rows_below_min_spend"] = int((~keep_rows).sum())
     cells = pd.DataFrame({
@@ -3226,6 +3297,7 @@ def run_fit(ds: Dataset, cfg: Settings, out_dir: Path, prior_doc: dict | None = 
         "script_version": SCRIPT_VERSION,
         "carbon_model_version": ds.model_version,
         "price_basis": ds.price_basis,
+        "waf_basis": ds.info.get("waf_basis", "list"),
         "window": [ds.months[0], ds.months[-1]],
         "months": len(ds.months),
         "accounts": ds.info["accounts"],
@@ -4028,6 +4100,13 @@ def predict_project(model: dict, project: pd.DataFrame, year: int | None = None,
         region, service = norm_region(line["region"]), _text(line.get("service")).strip()
         if region in nonfunctional:
             raise SystemExit(f"Region {region} is flagged nonfunctional in this model (--exclude-regions): no estimate")
+        basis = model.get("waf_basis", "list")
+        if service == WAF_SERVICE and basis == "requests":
+            raise SystemExit(f"This model values AWS WAF on its requests: give the line as {WAF_REQUESTS_FEATURE}, "
+                             f"with requests a month x ${WAF_REQUEST_USD * 1e6:.2f} per million plus premium requests "
+                             f"(Bot Control, Fraud Control) x ${WAF_PREMIUM_USD * 1e6:.2f} per million")
+        if service == WAF_REQUESTS_FEATURE and basis != "requests":
+            raise SystemExit(f"This model values AWS WAF at its list price: give the line as {WAF_SERVICE}")
         instance = _text(line.get("instance")).strip()
         given = None  # an instance line's features, decided by instance_line
         priced_as = ""
@@ -4687,6 +4766,11 @@ def main(argv=None):
                     help="column or SQL expression holding AWS usage types (auto: x_UsageType when the table has "
                          "it; none: no usage type, whole services only)")
     pp.add_argument("--out", default="data", type=Path)
+    pp.add_argument("--checkpoint", type=Path,
+                    help="saved Cost Explorer pages to build from (default: <out>/checkpoint): a variant of a pull, "
+                         "such as --waf requests, in another folder without querying again")
+    pp.add_argument("--waf", choices=WAF_BASES, default="list",
+                    help="value AWS WAF at its list price (default) or on its requests, as awswaf:requests")
     pp.add_argument("--profile", help="AWS profile of the management (payer) account")
     pp.add_argument("--skip-carbon", action="store_true", help="refresh spend only")
     pp.add_argument("--no-marketplace", dest="marketplace", action="store_false",
@@ -4824,15 +4908,15 @@ def main(argv=None):
         if not args.skip_carbon:
             write_data_file(pull_carbon(session, args.start, args.end), args.out, "carbon.csv")
         if args.source == "ce":
-            pull_spend_ce(session, args.start, args.end, args.price_cache, args.out / "checkpoint", args.workers,
-                          args.fresh, args.out / "unpriced.csv", spend_path=args.out / "spend.csv.gz",
-                          marketplace=args.marketplace)
+            pull_spend_ce(session, args.start, args.end, args.price_cache, args.checkpoint or args.out / "checkpoint",
+                          args.workers, args.fresh, args.out / "unpriced.csv", spend_path=args.out / "spend.csv.gz",
+                          marketplace=args.marketplace, waf_basis=args.waf)
         else:
             if not args.focus_table:
                 raise SystemExit("--focus-table is required with --source focus")
             athena = {"database": args.athena_database, "workgroup": args.athena_workgroup, "output": args.athena_output}
             spend, totals = pull_spend_focus(args.focus_table, args.start, args.end, args.engine, args.focus_where,
-                                             session, athena, args.focus_usage_type, args.price_cache)
+                                             session, athena, args.focus_usage_type, args.price_cache, args.waf)
             remove_data_file(args.out, "spend.csv")
             spend.to_csv(args.out / "spend.csv.gz", index=False, compression="gzip")
             totals.to_csv(args.out / FOCUS_TOTALS_FILE, index=False)
