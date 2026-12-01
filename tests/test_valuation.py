@@ -59,3 +59,31 @@ def test_without_aws_public_cost_nothing_changes():
     by = rows.groupby("price_basis", observed=True)["spend_usd"].sum()
     assert by["list"] == pytest.approx(13.5) and by["billed"] == pytest.approx(7.0)
     assert info["compare"] is None
+
+
+def test_coverage_of_aws_public_cost_is_reported_by_month_and_service(caplog):
+    rows = [("EU-LoadBalancerUsage", 100, 2.0)] * 3
+    elb = part(rows).assign(month=["2026-08", "2026-09", "2026-10"])
+    prices = {("AWSELB", "EU-LoadBalancerUsage"): 0.0135}
+    _, info = m.value_usage(elb, "AWSELB", prices, np.array([np.nan, 2.52, 2.52]))  # none in August
+    cov = info["coverage"].set_index("month")
+    assert cov.loc["2026-08", "covered_usd"] == 0 and cov.loc["2026-09", "covered_usd"] == pytest.approx(1.35)
+    ec2 = part([("EU-BoxUsage:m5.xlarge", 730, 300.0)])
+    _, info_ec2 = m.value_usage(ec2, "AmazonEC2", {("AmazonEC2", "EU-BoxUsage:m5.xlarge"): 0.214}, np.array([290.5]))
+    assert info_ec2["coverage"] is None  # instance hours keep the Price List: nothing to cover
+    with caplog.at_level("INFO"):
+        share = m.public_coverage([info["coverage"]], "AWS")
+    assert share["2026-08"] == 0 and share["2026-10"] == 1
+    assert "missing for much of the license-free usage of 2026-08 (0%)" in caplog.text
+    assert m.public_coverage([info["coverage"].assign(covered_usd=0.0)], "AWS") is None  # a pull without it
+
+
+def test_pricing_check_lists_kept_and_avoided_gaps_apart(caplog):
+    cmp = pd.DataFrame({"usage_type": ["EU-BoxUsage:m5.xlarge", "EU-LoadBalancerUsage"], "valued_at": ["price_list", "aws_public"],
+                        "price_list_usd": [156.2, 13.5], "aws_public_usd": [290.5, 25.2], "service": ["AmazonEC2", "AWSELB"]})
+    with caplog.at_level("INFO"):
+        m.pricing_check([cmp], None, "AWS")
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Price List against")]
+    assert len(lines) == 2
+    assert "license" in lines[0] and "AmazonEC2/EU-BoxUsage:m5.xlarge 54%" in lines[0] and "AWSELB" not in lines[0]
+    assert "AWS's cost" in lines[1] and "AWSELB/EU-LoadBalancerUsage 54%" in lines[1] and "AmazonEC2" not in lines[1]

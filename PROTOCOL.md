@@ -22,6 +22,7 @@ This protocol keeps contributions comparable and keeps spend private. Pull reque
    `python aws_carbon_model.py pull --start YYYY-MM --end YYYY-MM`
    Check the log:
    - At least 95% of spend should be at list price; see the largest usage without a public price.
+   - License-free usage should be valued at Cost Explorer's public on-demand cost in every month, with no warning naming a month or a service where it is missing.
    - No AWS Marketplace product should appear among the largest "Other" services.
 2. **Fit** with default settings, keeping at least 50 bootstrap draws:
    `python aws_carbon_model.py fit --data data --out model`
@@ -29,7 +30,7 @@ This protocol keeps contributions comparable and keeps spend private. Pull reque
    - **Keep the default options**, so the pooled coefficients mean the same thing in every file: EC2 and S3 split by component (feature names such as `AmazonEC2:compute` and `AmazonEC2:ebs@Other`), previous-generation families apart and dated by their move to Nitro hardware with `--moved` at its default, Region multipliers from EC2 and S3 and the Other bucket's own, nonfunctional Regions such as Bahrain left out, and the grid prior on the Region multipliers, under which Regions with fewer than 10 accounts are not exported.
    - **Options that pool anyway.** `--weight-power` changes how rows are weighted, not what a coefficient means; the reference estate's fit uses 0.5, which `diagnose` ranked first. EC2 coefficients stay in kg per list-price dollar with `--ec2-unit hours` too. Say in your pull request if you used either.
    - **Options that do not.** With `--ec2-split family`, `launch` or `age`, the split features (`AmazonEC2:r6i`, `AmazonEC2:compute-r-age6-8`) pool only with files that used the same split.
-   - **Script version.** Fit with script 0.3.3 or later: earlier versions fitted the families moved to Nitro hardware within `-xen`, where 0.3.3 gives them `-pg` features from the year after their move.
+   - **Script version.** Pull with script 0.3.9 or later, from pages saved by 0.3.8 or later (`--fresh` otherwise): earlier versions valued license-free usage at the lowest Price List price over products sharing its usage type, which undervalued load balancers, EFS throughput and data transfer, and so inflated their coefficients. Fit with 0.3.3 or later: earlier versions fitted the families moved to Nitro hardware within `-xen`, where 0.3.3 gives them `-pg` features from the year after their move.
 3. **Export** under a pseudonymous id of 3 to 40 lower-case letters, digits and hyphens:
    `python aws_carbon_model.py export --model model/model.json --contributor <your-id>`
    This writes `contributions/<version>/<your-id>.json`. Read the file before publishing it.

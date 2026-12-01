@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.9"
+SCRIPT_VERSION = "0.3.10"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -1074,7 +1074,7 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
     part["normalized_hours"] = hours
     part["normalized_hours_usd"] = np.where(hours > 0, part["spend_usd"].to_numpy(), 0.0)
     info = {"total": float(np.clip(spend, 0, None).sum()), "listed": float(spend[listed].sum()),
-            "billed": float(np.clip(billed, 0, None).sum()), "gaps": None, "compare": None,
+            "billed": float(np.clip(billed, 0, None).sum()), "gaps": None, "compare": None, "coverage": None,
             "from_list": float(spend[public & ~priced].sum()), "from_public": float(spend[public & priced].sum())}
     if list_usd is not None:
         both = priced & ~np.isnan(lst) & (lst > 0)
@@ -1083,6 +1083,12 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
                 "usage_type": np.asarray(uts)[codes[both]], "price_list_usd": by_list[both], "aws_public_usd": lst[both],
                 "valued_at": np.where(public[both], "aws_public", "price_list")}).groupby(
                 ["usage_type", "valued_at"], as_index=False).sum().assign(service=svc)
+        free = priced & ~licensed & (by_list > 0)  # where AWS's cost should replace the Price List's lowest price
+        if free.any():
+            info["coverage"] = pd.DataFrame({
+                "month": part["month"].astype(str).to_numpy()[free], "free_usd": by_list[free],
+                "covered_usd": np.where(public[free], by_list[free], 0.0)}).groupby(
+                "month", as_index=False).sum().assign(service=svc)
     if (~listed).any():
         info["gaps"] = part[~listed].groupby("usage_type", as_index=False, observed=True)[
             ["billed_usd", "quantity"]].sum().assign(service=svc)
@@ -1113,18 +1119,49 @@ def pricing_check(parts: list, path: Path | None, reference: str) -> pd.DataFram
     cmp = cmp.sort_values("gap_usd", key=abs, ascending=False)
     for kind, what in (("price_list", "usage that can carry a license, valued at the Price List (the gap: licenses "
                                       "and Spot priced out)"),
-                       ("aws_public", "other usage, valued at AWS's cost (the gap: what the Price List would miss)")):
+                       ("aws_public", "other usage, valued at AWS's cost (the gap: what the Price List would have "
+                                      "missed)")):
         sel = cmp[cmp["valued_at"] == kind]
         ours, theirs = sel["price_list_usd"].sum(), sel["aws_public_usd"].sum()
         if theirs > 0:
-            log.info("Price List against %s, %s: %.1f%%", reference, what, 100 * ours / theirs)
-    top = cmp.head(8)
-    log.info("Largest gaps (Price List minus AWS): %s", ", ".join(
-        f"{a}/{b} {r:.0%}" for a, b, r in zip(top["service"], top["usage_type"], top["ratio"].fillna(0))))
+            top = sel.head(6)
+            log.info("Price List against %s, %s: %.1f%%; largest gaps: %s", reference, what, 100 * ours / theirs,
+                     ", ".join(f"{a}/{b} {r:.0%}" for a, b, r in zip(top["service"], top["usage_type"],
+                                                                     top["ratio"].fillna(0))))
     if path:
         cmp.to_csv(path, index=False)
         log.info("Price List valuation and %s, usage type by usage type: %s", reference, path)
     return cmp
+
+
+PUBLIC_COVERAGE_DROP = 0.10  # a month this far below the median coverage is reported
+
+
+def public_coverage(parts: list, reference: str) -> pd.Series | None:
+    """How much license-free usage took AWS's public cost rather than the Price List's lowest price, by its Price
+    List value, overall and month by month. A month or a service where AWS's cost is missing keeps the old valuation,
+    which the fit would read as a change of intensity: both are reported."""
+    if not parts:
+        return None
+    cov = pd.concat(parts, ignore_index=True)
+    if cov["covered_usd"].sum() <= 0:
+        return None  # a pull from before AWS added it, already reported
+    by_month = cov.groupby("month")[["free_usd", "covered_usd"]].sum()
+    share = (by_month["covered_usd"] / by_month["free_usd"]).sort_index()
+    log.info("License-free usage valued at %s: %.1f%% of it at Price List value, by month from %.0f%% to %.0f%%",
+             reference, 100 * cov["covered_usd"].sum() / cov["free_usd"].sum(), 100 * share.min(), 100 * share.max())
+    low = share[share < share.median() - PUBLIC_COVERAGE_DROP]
+    if len(low):
+        log.warning("%s is missing for much of the license-free usage of %s: those months keep the Price List's "
+                    "lowest price, so their valuation differs from the others'. Leave them out of the window, or "
+                    "re-pull them with --fresh", reference, ", ".join(f"{m} ({v:.0%})" for m, v in low.items()))
+    by_svc = cov.groupby("service")[["free_usd", "covered_usd"]].sum()
+    gaps = by_svc[(by_svc["covered_usd"] < 0.5 * by_svc["free_usd"]) & (by_svc["free_usd"] > 0.01 * by_svc["free_usd"].sum())]
+    if len(gaps):
+        log.warning("%s is missing for most of the license-free usage of %s, valued at the Price List's lowest price "
+                    "instead", reference, ", ".join(f"{k} ({r.covered_usd / r.free_usd:.0%})"
+                                                     for k, r in gaps.sort_values("free_usd", ascending=False).iterrows()))
+    return share
 
 
 def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
@@ -1277,8 +1314,8 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             if stale.exists():
                 stale.unlink()
         pd.DataFrame(columns=out_cols).to_csv(tmp_path, index=False, compression=gz)
-    outs, gap_parts, compare_parts, mixes, other_spend, hour_mix = [], [], [], {}, {}, {}
-    total = listed = billed_total = from_public = public_over_list = 0.0
+    outs, gap_parts, compare_parts, cover_parts, mixes, other_spend, hour_mix = [], [], [], [], {}, {}, {}
+    total = listed = billed_total = from_public = 0.0
     for name in services:
         part = service_rows(name)
         if part.empty:
@@ -1289,11 +1326,12 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
         del part
         total, listed, billed_total = total + info["total"], listed + info["listed"], billed_total + info["billed"]
         from_public += info["from_list"]
-        public_over_list += info["from_public"]
         if info["gaps"] is not None:
             gap_parts.append(info["gaps"])
         if info["compare"] is not None:
             compare_parts.append(info["compare"])
+        if info["coverage"] is not None:
+            cover_parts.append(info["coverage"])
         if svc in SERVICE_COMPONENTS:
             for c, v in agg.groupby("component", observed=True)["spend_usd"].sum().items():
                 mixes.setdefault(svc, {})[c] = mixes.get(svc, {}).get(c, 0.0) + float(v)
@@ -1338,9 +1376,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
     if from_public > 0:
         log.info("Usage the Price List cannot price, at Cost Explorer's public on-demand cost instead of billed: $%s",
                  f"{from_public:,.0f}")
-    if public_over_list > 0:
-        log.info("Usage without a license, at Cost Explorer's public on-demand cost instead of the Price List's lowest "
-                 "price over products: $%s", f"{public_over_list:,.0f}")
+    public_coverage(cover_parts, "Cost Explorer's public on-demand cost")
     pricing_check(compare_parts, unpriced_path.with_name(PRICING_CHECK_FILE) if unpriced_path else None,
                   "Cost Explorer's public on-demand cost")
     if gap_parts:
@@ -1740,7 +1776,7 @@ def focus_spend(df: pd.DataFrame, prices_for=None) -> tuple:
         log.info("AWS Marketplace products left out: %s", ", ".join(f"{n} ${v:,.0f}" for n, v in dropped.items()))
     aws = df[~mkt & ~nocarbon]
     prices = prices_for({svc: set(g["usage_type"]) - {""} for svc, g in aws.groupby("service")}) if prices_for else {}
-    outs, gaps, compare, total, listed = [], [], [], 0.0, 0.0
+    outs, gaps, compare, cover, total, listed = [], [], [], [], 0.0, 0.0
     for svc, g in aws.groupby("service", sort=True):
         part = pd.DataFrame({"month": g["month"].to_numpy(), "account_id": g["account_id"].to_numpy(),
                              "region": pd.Categorical(g["region"].to_numpy()),
@@ -1754,7 +1790,10 @@ def focus_spend(df: pd.DataFrame, prices_for=None) -> tuple:
             gaps.append(info["gaps"])
         if info["compare"] is not None:
             compare.append(info["compare"])
+        if info["coverage"] is not None:
+            cover.append(info["coverage"])
     if prices:
+        public_coverage(cover, "FOCUS ListCost")
         pricing_check(compare, None, "FOCUS ListCost")
     mp = df[bedrock & ~nocarbon]
     if len(mp):
