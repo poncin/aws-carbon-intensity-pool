@@ -51,6 +51,7 @@ def run(tmp_path, rate="BEFORE_DISCOUNTS", model=MODEL, extra=()):
     s.stubs["pricing"].activate()  # every price is cached below: no request
     cache = tmp_path / "prices.json"
     cache.write_text(json.dumps({"_version": m.PRICE_CACHE_VERSION,
+                                 "AmazonEC2|EUW3-BoxUsage:m7i.xlarge": 0.2268,
                                  "AmazonEC2|EUW3-EBS:VolumeUsage.gp3": 0.0928,
                                  "AmazonRDS|EUW3-InstanceUsage:db.r6g.large": 0.26,
                                  "AmazonRDSOCPULicenseFees|EUW3-SQLServerLicenseUsage": 0.24,
@@ -111,3 +112,37 @@ def test_list_estimates():
 def test_predict_needs_one_source(tmp_path):
     with pytest.raises(SystemExit, match="--project FILE or --estimate ID"):
         m.main(["predict", "--model", str(tmp_path / "model.json")])
+
+
+def test_test_estimate_round_trip(tmp_path, capsys):
+    s = Session()
+    s.clients["sts"] = boto3.Session(region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="y").client("sts")
+    s.stubs["sts"] = Stubber(s.clients["sts"])
+    s.stubs["sts"].add_response("get_caller_identity", {"Account": "111122223333", "Arn": "arn:aws:iam::111122223333:root",
+                                                        "UserId": "x"})
+    pc = s.stubs["bcm-pricing-calculator"]
+    pc.add_response("create_workload_estimate", {"id": EID, "name": m.TEST_ESTIMATE_NAME, "status": "UPDATING",
+                                                 "rateType": "BEFORE_DISCOUNTS"})
+    pc.add_response("batch_create_workload_estimate_usage", {"items": [], "errors": []})
+    pc.add_response("get_workload_estimate", {"id": EID, "status": "VALID"})
+    pc.add_response("get_workload_estimate", {"id": EID, "name": m.TEST_ESTIMATE_NAME, "status": "VALID",
+                                              "rateType": "BEFORE_DISCOUNTS"})
+    prices = {"EUW3-BoxUsage:m7i.xlarge": 0.2268, "EUW3-EBS:VolumeUsage.gp3": 0.0928, "EUW3-LoadBalancerUsage": 0.0135,
+              "EUW3-TimedStorage-ByteHrs": 0.024, "EUW3-InstanceUsage:db.r6g.large": 0.257}
+    costs = {"EUW3-LoadBalancerUsage": 730 * 0.0252}
+    pc.add_response("list_workload_estimate_usage", {"items": [
+        item(svc, ut, amount, costs.get(ut, amount * prices[ut]), location="EU (Paris)", group=m.TEST_ESTIMATE_NAME)
+        for svc, ut, _, amount, _ in m.TEST_ESTIMATE_LINES]})
+    pc.add_response("delete_workload_estimate", {})
+    for st in s.stubs.values():
+        st.activate()
+    cache = tmp_path / "prices.json"
+    cache.write_text(json.dumps({"_version": m.PRICE_CACHE_VERSION,
+                                 **{f"{svc}|{ut}": prices[ut] for svc, ut, *_ in m.TEST_ESTIMATE_LINES}}))
+    project = m.test_workload_estimate(s, MODEL, cache, wait_s=0)
+    pc.assert_no_pending_responses()
+    out = capsys.readouterr().out
+    assert "FAIL" not in out and out.count("pass") == 4
+    assert project[project["instance"].fillna("") != ""]["monthly_hours"].tolist() == [730.0]
+    by = project.groupby("service")["monthly_spend_usd"].sum()
+    assert by["AWSELB"] == pytest.approx(730 * 0.0252) and by["AmazonRDS"] == pytest.approx(730 * 0.257)

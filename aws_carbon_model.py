@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.16"
+SCRIPT_VERSION = "0.3.17"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -4042,7 +4042,8 @@ def list_workload_estimates(session) -> pd.DataFrame:
     return pd.DataFrame([{c: it.get(c) for c in cols} for it in rows], columns=cols)
 
 
-def estimate_project(session, estimate_id: str, model: dict, cache_path: Path | None = None) -> pd.DataFrame:
+def estimate_project(session, estimate_id: str, model: dict, cache_path: Path | None = None,
+                     lines_out: list | None = None) -> pd.DataFrame:
     """A Pricing Calculator workload estimate, read by API, as a project: its usage lines (service code, usage type,
     location, monthly quantity) valued the way the pull values usage, so a project is priced as the fit's data was.
 
@@ -4050,7 +4051,8 @@ def estimate_project(session, estimate_id: str, model: dict, cache_path: Path | 
     - other usage goes through value_usage: the Price List's lowest price for instance hours of other services
       (licenses and engine premiums out), AWS's public cost from the estimate where it is at before-discount rates,
       licenses billed on their own left out, Shield-protected WAF at its standard price, WAF on the model's basis;
-    - lines are summed by estimate group, Region and the model's feature (component for EC2 and S3)."""
+    - lines are summed by estimate group, Region and the model's feature (component for EC2 and S3).
+    lines_out, when given, receives one row per usage line as read, with its Region and Price List value."""
     pc = session.client("bcm-pricing-calculator", region_name=PRICING_CALCULATOR_REGION, config=_boto_config())
     head = pc.get_workload_estimate(identifier=estimate_id)
     rate = head.get("rateType", "")
@@ -4066,10 +4068,15 @@ def estimate_project(session, estimate_id: str, model: dict, cache_path: Path | 
     names = region_codes()
     rows, unplaced = [], set()
     for it in items:
-        if it.get("status") == "INVALID":
-            continue
         svc, ut = str(it.get("serviceCode") or ""), str(it.get("usageType") or "")
         region = _estimate_region(svc, it.get("location"), ut, names)
+        if lines_out is not None:
+            q = it.get("quantity") or {}
+            lines_out.append({"group": it.get("group"), "service": svc, "usage_type": ut, "operation": it.get("operation"),
+                              "location": it.get("location"), "region": region, "amount": q.get("amount"),
+                              "unit": q.get("unit"), "status": it.get("status"), "estimate_cost_usd": it.get("cost")})
+        if it.get("status") == "INVALID":
+            continue
         if region is None:
             unplaced.add(f"{svc}/{ut} ({it.get('location')})")
             continue
@@ -4088,8 +4095,26 @@ def estimate_project(session, estimate_id: str, model: dict, cache_path: Path | 
                       "monthly_hours": r.quantity, "monthly_spend_usd": np.nan,
                       "item": " ".join(x for x in (r.group, r.usage_type) if x)})
     rest = df[~hours]
-    prices = public_prices(session, {svc: set(g["usage_type"]) for svc, g in rest.groupby("service")},
-                           {svc: [svc] for svc in rest["service"].unique()}, cache_path) if len(rest) else {}
+    prices = public_prices(session, {svc: set(g["usage_type"]) for svc, g in df.groupby("service")},
+                           {svc: [svc] for svc in df["service"].unique()}, cache_path) if len(df) else {}
+    # The estimate's cost against the Price List value of the same usage: near 100% where the rates are before
+    # discounts and the quantities monthly, as assumed; above it for licenses, engines and products the lowest
+    # price undervalues (load balancers), which the valuation handles
+    df["price_list_usd"] = [q * prices.get((sv, u), np.nan) if prices.get((sv, u)) else np.nan
+                            for sv, u, q in zip(df["service"], df["usage_type"], df["quantity"])]
+    if lines_out is not None:
+        pl = {(r.service, r.usage_type): r.price_list_usd / r.quantity if r.quantity else np.nan
+              for r in df.itertuples(index=False)}
+        for x in lines_out:
+            unit = pl.get((x["service"], x["usage_type"]), np.nan)
+            x["price_list_usd"] = unit * float(x["amount"] or 0) if np.isfinite(unit) else np.nan
+            x["cost_over_price_list"] = (float(x["estimate_cost_usd"] or 0) / x["price_list_usd"]
+                                         if np.isfinite(x["price_list_usd"]) and x["price_list_usd"] > 0 else np.nan)
+    both = df[(df["price_list_usd"] > 0) & (df["cost"] > 0)]
+    if len(both):
+        by = both.groupby("service")[["cost", "price_list_usd"]].sum()
+        log.info("The estimate's cost against the Price List value of its usage (%s rates): %s", rate or "unknown",
+                 ", ".join(f"{k} {r.cost / r.price_list_usd:.0%}" for k, r in by.iterrows()))
     month, basis = date.today().strftime("%Y-%m"), model.get("waf_basis", "list")
     listed = total = 0.0
     for (group, svc), g in rest.groupby(["group", "service"], sort=True):
@@ -4115,6 +4140,75 @@ def estimate_project(session, estimate_id: str, model: dict, cache_path: Path | 
              head.get("name", estimate_id), rate or "unknown", len(items), len(lines),
              sum(1 for x in lines if x.get("instance")))
     return pd.DataFrame(lines)
+
+
+# A small workload of known usage in Paris, to check on a real account how the API reads back what it is given
+TEST_ESTIMATE_NAME = "carbon-intensity-pool-test"
+TEST_ESTIMATE_LINES = [  # service code, usage type, operation, amount a month, what it is
+    ("AmazonEC2", "EUW3-BoxUsage:m7i.xlarge", "RunInstances", 730.0, "an m7i.xlarge Linux instance, all month"),
+    ("AmazonEC2", "EUW3-EBS:VolumeUsage.gp3", "CreateVolume-Gp3", 100.0, "100 GB of gp3 volumes"),
+    ("AWSELB", "EUW3-LoadBalancerUsage", "LoadBalancing:Application", 730.0, "an Application Load Balancer"),
+    ("AmazonS3", "EUW3-TimedStorage-ByteHrs", "StandardStorage", 1000.0, "1,000 GB in S3 Standard"),
+    ("AmazonRDS", "EUW3-InstanceUsage:db.r6g.large", "CreateDBInstance:0014", 730.0, "a db.r6g.large PostgreSQL instance"),
+]
+
+
+def test_workload_estimate(session, model: dict, cache_path: Path | None = None, keep: bool = False,
+                           wait_s: int = 300) -> pd.DataFrame:
+    """Create a workload estimate of known usage, read it back as predict --estimate does, report what came back
+    (Region, quantities, the estimate's cost against the Price List), and delete it unless kept."""
+    pc = session.client("bcm-pricing-calculator", region_name=PRICING_CALCULATOR_REGION, config=_boto_config())
+    account = session.client("sts", config=_boto_config()).get_caller_identity()["Account"]
+    eid = pc.create_workload_estimate(name=TEST_ESTIMATE_NAME, rateType="BEFORE_DISCOUNTS")["id"]
+    log.info("Created workload estimate %s (%s), before-discount rates", TEST_ESTIMATE_NAME, eid)
+    try:
+        resp = pc.batch_create_workload_estimate_usage(workloadEstimateId=eid, usage=[
+            {"serviceCode": svc, "usageType": ut, "operation": op, "key": f"line{i}", "group": TEST_ESTIMATE_NAME,
+             "usageAccountId": account, "amount": amount}
+            for i, (svc, ut, op, amount, _) in enumerate(TEST_ESTIMATE_LINES)])
+        for err in resp.get("errors", []):
+            log.warning("Usage line refused: %s", err)
+        status, waited = "", 0
+        while waited <= wait_s:
+            status = pc.get_workload_estimate(identifier=eid).get("status", "")
+            if status != "UPDATING":
+                break
+            time.sleep(5)
+            waited += 5
+        log.info("Estimate %s after %d s", status or "of unknown status", waited)
+        lines = []
+        project = estimate_project(session, eid, model, cache_path, lines_out=lines)
+    finally:
+        if keep:
+            log.info("Kept workload estimate %s: delete it in the console, or run predict --estimate %s to read it again",
+                     eid, eid)
+        else:
+            pc.delete_workload_estimate(identifier=eid)
+            log.info("Deleted workload estimate %s", eid)
+    sent = {ut: (amount, what) for _, ut, _, amount, what in TEST_ESTIMATE_LINES}
+    read = pd.DataFrame(lines)
+    print("\nWhat the API gave back for the test estimate's usage lines:")
+    if read.empty:
+        print("  nothing: the estimate has no usage lines (see the warnings above)")
+        return project
+    read["sent"] = read["usage_type"].map(lambda u: sent.get(u, (np.nan, ""))[0])
+    cols = ["usage_type", "location", "region", "sent", "amount", "unit", "status", "estimate_cost_usd",
+            "price_list_usd", "cost_over_price_list"]
+    print(read[cols].to_string(index=False, float_format=lambda v: f"{v:,.4g}"))
+    checks = [
+        ("every line placed in eu-west-3", bool((read["region"] == "eu-west-3").all())),
+        ("quantities read back as sent, so per month", bool(np.allclose(read["amount"].astype(float), read["sent"]))),
+        ("every line valid", bool((read["status"] == "VALID").all())),
+        ("EC2, EBS and S3 cost at the Price List value (before-discount rates)", bool(
+            read[read["usage_type"].str.contains("BoxUsage|EBS:|TimedStorage")]["cost_over_price_list"]
+            .between(0.95, 1.05).all())),
+    ]
+    print("\nChecks:")
+    for what, ok in checks:
+        print(f"  {'pass' if ok else 'FAIL'}  {what}")
+    print("  (the load balancer's cost sits above the Price List's lowest load balancer price: expected, and valued at "
+          "the estimate's cost)")
+    return project
 
 
 def read_project(path: Path, model: dict) -> pd.DataFrame:
@@ -4989,6 +5083,11 @@ def main(argv=None):
                          "or an AWS Pricing Calculator CSV export")
     pr.add_argument("--estimate", help="a Pricing Calculator workload estimate's id, read by API instead of a file")
     pr.add_argument("--list-estimates", action="store_true", help="list the account's workload estimates and stop")
+    pr.add_argument("--test-estimate", action="store_true",
+                    help="create a small workload estimate of known usage, read it back, report what came back, "
+                         "delete it, and predict it")
+    pr.add_argument("--keep-test-estimate", action="store_true", help="with --test-estimate: do not delete it")
+    pr.add_argument("--estimate-lines", type=Path, help="with --estimate: write its usage lines, as read, to this CSV")
     pr.add_argument("--profile", help="AWS profile of the account holding the workload estimate")
     pr.add_argument("--price-cache", type=Path, default=Path.home() / ".cache" / "aws-carbon-intensity-pool" / "prices.json",
                     help="Price List cache shared with pull")
@@ -5085,11 +5184,19 @@ def main(argv=None):
             est = list_workload_estimates(_session(args.profile))
             print(est.to_string(index=False) if len(est) else "No workload estimates in this account")
             return
-        if bool(args.project) == bool(args.estimate):
-            raise SystemExit("predict: give --project FILE or --estimate ID (see --list-estimates)")
+        if sum(map(bool, (args.project, args.estimate, args.test_estimate))) != 1:
+            raise SystemExit("predict: give --project FILE or --estimate ID (see --list-estimates), or --test-estimate")
         model = json.loads(args.model.read_text())
-        project = (estimate_project(_session(args.profile), args.estimate, model, args.price_cache) if args.estimate
-                   else read_project(args.project, model))
+        if args.test_estimate:
+            project = test_workload_estimate(_session(args.profile), model, args.price_cache, args.keep_test_estimate)
+        elif args.estimate:
+            lines = [] if args.estimate_lines else None
+            project = estimate_project(_session(args.profile), args.estimate, model, args.price_cache, lines)
+            if lines is not None:
+                pd.DataFrame(lines).to_csv(args.estimate_lines, index=False)
+                log.info("Usage lines as read: %s", args.estimate_lines)
+        else:
+            project = read_project(args.project, model)
         est = predict_project(model, project, args.year, physical=args.physical)
         pd.set_option("display.width", 200)
         print(est.round(2).to_string(index=False))
