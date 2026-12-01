@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.8"
+SCRIPT_VERSION = "0.3.9"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -1018,6 +1018,13 @@ def _run_all(func, items, workers: int, label: str):
                 log.info("%s: %d/%d done", label, i, len(items))
 
 
+# Usage whose price can include a license (operating system, database engine, pre-installed software): valued at the
+# Price List's lowest price over those, since licenses carry no carbon. Other usage that shares a usage type across
+# products priced differently (Application, Network and Gateway Load Balancers; EFS reads and writes; tiers) is
+# valued at AWS's own public on-demand cost when the source gives it: the lowest price would undervalue it.
+LICENSED_USAGE = {"AmazonEC2": re.compile(r"(BoxUsage|SpotUsage|DedicatedUsage|UnusedBox|UnusedDed|HostUsage):"),
+                  "AmazonRDS": re.compile(r"(InstanceUsage|Multi-AZUsage|Multi-AZClusterUsage)")}
+
 SPEND_COLUMNS = ["month", "account_id", "region", "service", "component", "family", "bucket", "spend_usd", "price_basis",
                  "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
 SPEND_SUMS = ["spend_usd", "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
@@ -1027,25 +1034,34 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
     """One service's usage rows -> its spend.csv rows, and figures for the pull's log. Shared by the Cost Explorer
     and FOCUS sources, so both value usage alike.
 
-    part: month, account_id, region, usage_type (categorical), quantity, billed_usd. Each row is valued at the
-    public price of its usage type (prices[(svc, usage type)], the lowest over operating systems and engines),
-    else at list_usd where given and not NaN (AWS's own public on-demand cost: Cost Explorer's PublicOnDemandCost,
-    FOCUS ListCost), else at its billed cost. Instance usage of EC2 is also counted in normalized instance-hours.
-    Rows are summed by month, account, Region, component and family. info["compare"] holds, per usage type, the
-    Price List valuation next to list_usd for the same rows: licenses, Spot and tiers show up there.
+    part: month, account_id, region, usage_type (categorical), quantity, billed_usd. list_usd, where given and not
+    NaN, is AWS's own public on-demand cost of the row (Cost Explorer's PublicOnDemandCost, FOCUS ListCost).
+    - Usage that can carry a license (LICENSED_USAGE: EC2 and RDS instance hours) is valued at the Price List's
+      lowest public price of its usage type over operating systems and engines (prices[(svc, usage type)]);
+    - other usage at AWS's public on-demand cost when it is positive, since the lowest price over products sharing a
+      usage type (load balancer kinds, EFS reads and writes) would undervalue it, else at the Price List price;
+    - usage the Price List cannot price at AWS's public on-demand cost, else at its billed cost.
+    Instance usage of EC2 is also counted in normalized instance-hours. Rows are summed by month, account, Region,
+    component and family. info["compare"] holds, per usage type, the Price List valuation next to AWS's public cost
+    for the same rows, and which of the two the rows were valued at.
     """
     uts, codes = part["usage_type"].cat.categories, part["usage_type"].cat.codes.to_numpy()
     unit = np.array([np.nan if prices.get((svc, u)) is None else prices[(svc, u)] for u in uts], float)[codes]
     qty, billed = part["quantity"].to_numpy(float), part["billed_usd"].to_numpy(float)
     priced = ~np.isnan(unit) & (qty > 0)
-    spend = np.where(priced, qty * np.nan_to_num(unit), billed)
+    rx = LICENSED_USAGE.get(svc)
+    licensed = (np.array([bool(rx.search(str(u))) for u in uts], bool)[codes] if rx is not None and len(uts)
+                else np.zeros(len(part), bool))
+    by_list = qty * np.nan_to_num(unit)
+    spend = np.where(priced, by_list, billed)
     listed = priced.copy()
+    public = np.zeros(len(part), bool)
     own_unit = {}
     if list_usd is not None:
         lst = np.asarray(list_usd, float)
-        alt = ~priced & ~np.isnan(lst)
-        spend, listed = np.where(alt, lst, spend), priced | alt
-        ok = alt & (qty > 0)  # the usage type's own list price per unit, for bare-metal sizes below
+        public = (~priced & ~np.isnan(lst)) | (priced & ~licensed & ~np.isnan(lst) & (lst > 0))
+        spend, listed = np.where(public, lst, spend), priced | public
+        ok = public & (qty > 0)  # the usage type's own list price per unit, for bare-metal sizes below
         if ok.any():
             per = pd.DataFrame({"c": codes[ok], "u": lst[ok], "q": qty[ok]}).groupby("c")[["u", "q"]].sum()
             own_unit = {uts[c]: r.u / r.q for c, r in per.iterrows() if r.q > 0}
@@ -1059,13 +1075,14 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None) -> tu
     part["normalized_hours_usd"] = np.where(hours > 0, part["spend_usd"].to_numpy(), 0.0)
     info = {"total": float(np.clip(spend, 0, None).sum()), "listed": float(spend[listed].sum()),
             "billed": float(np.clip(billed, 0, None).sum()), "gaps": None, "compare": None,
-            "from_list": float(spend[listed & ~priced].sum())}
+            "from_list": float(spend[public & ~priced].sum()), "from_public": float(spend[public & priced].sum())}
     if list_usd is not None:
-        both = priced & ~np.isnan(lst)
+        both = priced & ~np.isnan(lst) & (lst > 0)
         if both.any():
-            info["compare"] = pd.DataFrame({"usage_type": np.asarray(uts)[codes[both]], "price_list_usd": spend[both],
-                                            "aws_public_usd": lst[both]}).groupby("usage_type", as_index=False).sum() \
-                .assign(service=svc)
+            info["compare"] = pd.DataFrame({
+                "usage_type": np.asarray(uts)[codes[both]], "price_list_usd": by_list[both], "aws_public_usd": lst[both],
+                "valued_at": np.where(public[both], "aws_public", "price_list")}).groupby(
+                ["usage_type", "valued_at"], as_index=False).sum().assign(service=svc)
     if (~listed).any():
         info["gaps"] = part[~listed].groupby("usage_type", as_index=False, observed=True)[
             ["billed_usd", "quantity"]].sum().assign(service=svc)
@@ -1089,14 +1106,18 @@ def pricing_check(parts: list, path: Path | None, reference: str) -> pd.DataFram
     if not parts:
         log.info("No %s to check the Price List valuation against (a pull from before AWS added it)", reference)
         return None
-    cmp = pd.concat(parts, ignore_index=True).groupby(["service", "usage_type"], as_index=False)[
+    cmp = pd.concat(parts, ignore_index=True).groupby(["service", "usage_type", "valued_at"], as_index=False)[
         ["price_list_usd", "aws_public_usd"]].sum()
     cmp["ratio"] = (cmp["price_list_usd"] / cmp["aws_public_usd"].where(cmp["aws_public_usd"] > 0)).round(4)
     cmp["gap_usd"] = cmp["price_list_usd"] - cmp["aws_public_usd"]
     cmp = cmp.sort_values("gap_usd", key=abs, ascending=False)
-    ours, theirs = cmp["price_list_usd"].sum(), cmp["aws_public_usd"].sum()
-    log.info("Price List valuation against %s, on the usage both price: %.1f%% overall", reference,
-             100 * ours / theirs if theirs > 0 else float("nan"))
+    for kind, what in (("price_list", "usage that can carry a license, valued at the Price List (the gap: licenses "
+                                      "and Spot priced out)"),
+                       ("aws_public", "other usage, valued at AWS's cost (the gap: what the Price List would miss)")):
+        sel = cmp[cmp["valued_at"] == kind]
+        ours, theirs = sel["price_list_usd"].sum(), sel["aws_public_usd"].sum()
+        if theirs > 0:
+            log.info("Price List against %s, %s: %.1f%%", reference, what, 100 * ours / theirs)
     top = cmp.head(8)
     log.info("Largest gaps (Price List minus AWS): %s", ", ".join(
         f"{a}/{b} {r:.0%}" for a, b, r in zip(top["service"], top["usage_type"], top["ratio"].fillna(0))))
@@ -1257,7 +1278,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
                 stale.unlink()
         pd.DataFrame(columns=out_cols).to_csv(tmp_path, index=False, compression=gz)
     outs, gap_parts, compare_parts, mixes, other_spend, hour_mix = [], [], [], {}, {}, {}
-    total = listed = billed_total = from_public = 0.0
+    total = listed = billed_total = from_public = public_over_list = 0.0
     for name in services:
         part = service_rows(name)
         if part.empty:
@@ -1268,6 +1289,7 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
         del part
         total, listed, billed_total = total + info["total"], listed + info["listed"], billed_total + info["billed"]
         from_public += info["from_list"]
+        public_over_list += info["from_public"]
         if info["gaps"] is not None:
             gap_parts.append(info["gaps"])
         if info["compare"] is not None:
@@ -1316,6 +1338,9 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
     if from_public > 0:
         log.info("Usage the Price List cannot price, at Cost Explorer's public on-demand cost instead of billed: $%s",
                  f"{from_public:,.0f}")
+    if public_over_list > 0:
+        log.info("Usage without a license, at Cost Explorer's public on-demand cost instead of the Price List's lowest "
+                 "price over products: $%s", f"{public_over_list:,.0f}")
     pricing_check(compare_parts, unpriced_path.with_name(PRICING_CHECK_FILE) if unpriced_path else None,
                   "Cost Explorer's public on-demand cost")
     if gap_parts:

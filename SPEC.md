@@ -110,11 +110,11 @@ Spend must reflect consumption at list price, not what the company pays, or disc
 | --- | --- |
 | All usage, whatever covers it: on-demand, Savings Plan, Reserved Instance | Usage quantity × public on-demand price of its usage type |
 | Spot usage | Priced at the matching on-demand instance (Fargate Spot at Fargate) |
-| A usage type sold under several products (operating systems, database engines) | Lowest public price: licenses carry no carbon |
-| Tiered prices | First paid tier |
+| EC2 and RDS instance hours, sold under several operating systems, engines and pre-installed software | Lowest public price of the usage type: licenses carry no carbon |
+| Other usage | Cost Explorer's public on-demand cost where it gives a positive one: tiers as AWS applies them, and products that share a usage type at their own price (Application, Network and Gateway Load Balancers; EFS reads and writes), which the lowest price over them would undervalue; else the Price List's first paid tier |
 | EC2 instance usage (BoxUsage, SpotUsage, DedicatedUsage, UnusedBox) | Instance family recorded (also for dedicated hosts); also in normalized instance-hours: usage quantity × the size's factor (nano 0.25, large 4, xlarge 8, N-xlarge 8N); a bare-metal size counts as the sized instance of the same list price; dedicated-host hours, CPU credits and EBS-optimized fees stay in dollars |
 | Usage the Price List cannot price | Cost Explorer's public on-demand cost of it (`PublicOnDemandCost`, since November 2026); without one, billed cost, listed in `data/unpriced.csv`; at least 95% of spend must be at list price |
-| Check of the repricing | Where both exist, the Price List valuation next to Cost Explorer's public on-demand cost, usage type by usage type, in `data/pricing_check.csv`: below 100% for licenses priced out and Spot at on-demand Linux, above it for a tier or a mismatched price |
+| Check of the repricing | Where both exist, the Price List valuation next to Cost Explorer's public on-demand cost, usage type by usage type, and which of the two it was valued at, in `data/pricing_check.csv`. On one month of the real estate, licenses showed as the expected gaps (SQL Server Enterprise hours priced at 13–17% of AWS's cost, Windows at 60–80%), and the lowest-price rule undervalued Elastic Load Balancing (56%), EFS Elastic Throughput (56%) and S3 data transfer out (4%), which are now valued at AWS's cost |
 | Commitment purchases and fees, credits, tax, refunds | Excluded by record type (only Usage, DiscountedUsage, SavingsPlanCoveredUsage) |
 | Support plans, AWS Countdown | Excluded by service name |
 | AWS Marketplace | Excluded by billing entity, except models run by Bedrock, pulled at billed per-token price |
