@@ -13,384 +13,389 @@
       "regions": {
         "af-south-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 1.971298,
-          "se": 0.465364
+          "log_alpha": 1.97135,
+          "se": 0.465365
         },
         "ap-east-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.591393,
-          "se": 0.625212
+          "log_alpha": 0.591374,
+          "se": 0.625264
         },
         "ap-northeast-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -1.048135,
-          "se": 0.687774
+          "log_alpha": -1.048181,
+          "se": 0.687822
         },
         "ap-northeast-2@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.086315,
-          "se": 0.653784
+          "log_alpha": -0.086353,
+          "se": 0.653833
         },
         "ap-northeast-3@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.687914,
-          "se": 0.702864
+          "log_alpha": 0.687873,
+          "se": 0.702913
         },
         "ap-south-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 1.560462,
-          "se": 0.340665
+          "log_alpha": 1.560459,
+          "se": 0.340715
         },
         "ap-south-2@Other": {
           "accounts": "200-999",
-          "log_alpha": 1.44289,
-          "se": 0.525195
+          "log_alpha": 1.442899,
+          "se": 0.525349
         },
         "ap-southeast-1": {
           "accounts": "10-49",
-          "log_alpha": 0.225769,
-          "se": 0.114784
+          "log_alpha": 0.226826,
+          "se": 0.115397
         },
         "ap-southeast-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.096527,
-          "se": 0.173039
+          "log_alpha": 0.096542,
+          "se": 0.173045
         },
         "ap-southeast-2": {
           "accounts": "10-49",
-          "log_alpha": -0.546605,
-          "se": 0.47151
+          "log_alpha": -0.536362,
+          "se": 0.470664
         },
         "ap-southeast-2@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.420453,
-          "se": 0.141602
+          "log_alpha": 0.420467,
+          "se": 0.141604
         },
         "ap-southeast-3@Other": {
           "accounts": "200-999",
-          "log_alpha": 1.099921,
-          "se": 0.608494
+          "log_alpha": 1.099946,
+          "se": 0.608543
         },
         "ap-southeast-4@Other": {
           "accounts": "200-999",
-          "log_alpha": 1.679357,
-          "se": 0.597748
+          "log_alpha": 1.679367,
+          "se": 0.597836
         },
         "ca-central-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.602724,
-          "se": 0.519334
+          "log_alpha": -0.602703,
+          "se": 0.519348
         },
         "eu-central-1": {
           "accounts": "50-199",
-          "log_alpha": -0.109759,
-          "se": 0.067885
+          "log_alpha": -0.11371,
+          "se": 0.069238
         },
         "eu-central-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.027564,
-          "se": 0.170772
+          "log_alpha": -0.027569,
+          "se": 0.170789
         },
         "eu-central-2@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.440737,
-          "se": 0.613919
+          "log_alpha": -0.440723,
+          "se": 0.613964
         },
         "eu-north-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.871848,
-          "se": 0.564571
+          "log_alpha": -0.871699,
+          "se": 0.564598
         },
         "eu-south-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.786529,
-          "se": 0.568468
+          "log_alpha": 0.786507,
+          "se": 0.568509
         },
         "eu-south-2@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.27348,
-          "se": 1.06713
+          "log_alpha": 0.27345,
+          "se": 1.067194
         },
         "eu-west-1": {
           "accounts": "200-999",
-          "log_alpha": 0.031019,
-          "se": 0.016546
+          "log_alpha": 0.028437,
+          "se": 0.018984
         },
         "eu-west-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.31859,
-          "se": 0.160447
+          "log_alpha": -0.318584,
+          "se": 0.160467
         },
         "eu-west-2": {
           "accounts": "10-49",
-          "log_alpha": 0.013972,
-          "se": 0.125472
+          "log_alpha": 0.022383,
+          "se": 0.124964
         },
         "eu-west-2@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.126046,
-          "se": 0.224088
+          "log_alpha": 0.12606,
+          "se": 0.224134
         },
         "eu-west-3": {
           "accounts": "50-199",
-          "log_alpha": -0.026259,
-          "se": 0.176154
+          "log_alpha": -0.003035,
+          "se": 0.242242
         },
         "eu-west-3@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.109344,
-          "se": 0.168565
+          "log_alpha": -0.109352,
+          "se": 0.168551
         },
         "il-central-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.939199,
-          "se": 0.642904
+          "log_alpha": 0.939201,
+          "se": 0.642957
         },
         "me-central-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.361424,
-          "se": 0.632233
+          "log_alpha": 0.361432,
+          "se": 0.632281
         },
         "sa-east-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -1.184069,
-          "se": 0.416808
+          "log_alpha": -1.184062,
+          "se": 0.416793
         },
         "us-east-1": {
           "accounts": "10-49",
-          "log_alpha": -0.304108,
-          "se": 0.070537
+          "log_alpha": -0.30103,
+          "se": 0.070867
         },
         "us-east-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.694918,
-          "se": 0.258002
+          "log_alpha": -0.694975,
+          "se": 0.258007
         },
         "us-east-2": {
           "accounts": "10-49",
-          "log_alpha": -0.160704,
-          "se": 0.143215
+          "log_alpha": -0.161097,
+          "se": 0.143633
         },
         "us-east-2@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.325792,
-          "se": 0.224301
+          "log_alpha": 0.325672,
+          "se": 0.2243
         },
         "us-west-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.011278,
-          "se": 0.654648
+          "log_alpha": 0.011307,
+          "se": 0.654676
         },
         "us-west-2": {
           "accounts": "10-49",
-          "log_alpha": -0.713067,
-          "se": 0.149922
+          "log_alpha": -0.717129,
+          "se": 0.148152
         },
         "us-west-2@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.661292,
-          "se": 0.248435
+          "log_alpha": -0.661273,
+          "se": 0.248357
         }
       },
       "services": {
         "AWSCertificateManager": {
           "accounts": "50-199",
-          "log_beta": -2.617401,
-          "se": 1.331849
+          "log_beta": -2.618037,
+          "se": 1.331549
         },
         "AWSCloudTrail": {
           "accounts": "50-199",
-          "log_beta": -2.55661,
-          "se": 0.708879
+          "log_beta": -2.556522,
+          "se": 0.708892
         },
         "AWSGlue": {
           "accounts": "200-999",
-          "log_beta": -4.146217,
-          "se": 0.672629
+          "log_beta": -4.146237,
+          "se": 0.672927
         },
         "AWSLambda": {
           "accounts": "200-999",
-          "log_beta": -2.242323,
-          "se": 0.218687
+          "log_beta": -2.242325,
+          "se": 0.218702
         },
         "AmazonAppStream": {
           "accounts": "10-49",
-          "log_beta": -3.539953,
-          "se": 0.244335
+          "log_beta": -3.53993,
+          "se": 0.244316
         },
         "AmazonAthena": {
           "accounts": "200-999",
-          "log_beta": -2.053634,
-          "se": 0.277207
+          "log_beta": -2.053644,
+          "se": 0.277279
         },
         "AmazonBedrock/eu-central-1": {
           "accounts": "10-49",
           "global_only": true,
-          "log_beta": -0.835202,
-          "se": 0.149048
+          "log_beta": -0.835196,
+          "se": 0.149465
         },
         "AmazonBedrock/eu-west-1": {
           "accounts": "50-199",
           "global_only": true,
-          "log_beta": 2.256886,
-          "se": 0.176903
+          "log_beta": 2.256887,
+          "se": 0.176923
         },
         "AmazonBedrock/other-regions": {
           "accounts": "10-49",
           "global_only": true,
-          "log_beta": 2.690191,
-          "se": 0.659698
+          "log_beta": 2.690511,
+          "se": 0.658148
         },
         "AmazonCloudFront": {
           "accounts": "200-999",
           "global_only": true,
-          "log_beta": -4.679769,
-          "se": 0.506235
+          "log_beta": -4.679768,
+          "se": 0.506236
         },
         "AmazonCloudWatch": {
           "accounts": "200-999",
-          "log_beta": -4.5994,
-          "se": 0.445577
+          "log_beta": -4.599356,
+          "se": 0.445579
         },
         "AmazonDynamoDB": {
           "accounts": "200-999",
           "log_beta": -1.761702,
-          "se": 0.185206
+          "se": 0.18523
         },
         "AmazonEC2:accelerated": {
           "accounts": "10-49",
-          "log_beta": -3.177676,
-          "se": 0.257561
+          "log_beta": -3.170305,
+          "se": 0.264372
         },
         "AmazonEC2:compute": {
           "accounts": "200-999",
-          "log_beta": -4.082977,
-          "se": 0.159229
+          "log_beta": -4.040885,
+          "se": 0.16155
         },
         "AmazonEC2:compute-c": {
           "accounts": "50-199",
-          "log_beta": -3.837758,
-          "se": 0.199266
+          "log_beta": -3.847751,
+          "se": 0.206193
         },
         "AmazonEC2:compute-graviton": {
           "accounts": "50-199",
-          "log_beta": -3.959431,
-          "se": 0.098976
+          "log_beta": -3.961098,
+          "se": 0.098797
         },
         "AmazonEC2:compute-r": {
           "accounts": "200-999",
-          "log_beta": -3.729091,
-          "se": 0.071763
+          "log_beta": -3.728427,
+          "se": 0.073234
         },
         "AmazonEC2:compute-storage": {
           "accounts": "10-49",
-          "log_beta": -3.147585,
-          "se": 0.351438
+          "log_beta": -3.146115,
+          "se": 0.351339
         },
         "AmazonEC2:compute-storage-xen": {
           "accounts": "50-199",
-          "log_beta": -3.082699,
-          "se": 0.064118
+          "log_beta": -3.082572,
+          "se": 0.064843
         },
         "AmazonEC2:ebs": {
           "accounts": "200-999",
-          "log_beta": -4.580811,
-          "se": 0.432345
+          "log_beta": -4.597182,
+          "se": 0.439292
         },
         "AmazonEC2:ebs@Other": {
           "accounts": "200-999",
-          "log_beta": -5.306647,
-          "se": 0.36081
+          "log_beta": -5.306729,
+          "se": 0.360885
         },
         "AmazonEC2:highmem": {
           "accounts": "10-49",
-          "log_beta": -3.846068,
-          "se": 0.057675
+          "log_beta": -3.841967,
+          "se": 0.058682
+        },
+        "AmazonEC2:other-instances": {
+          "accounts": "<10",
+          "log_beta": -4.312315,
+          "se": 0.361297
         },
         "AmazonEC2:snapshot@Other": {
           "accounts": "200-999",
-          "log_beta": -4.988257,
-          "se": 0.809687
+          "log_beta": -4.988512,
+          "se": 0.810656
         },
         "AmazonEC2:xen": {
           "accounts": "<10",
-          "log_beta": -4.738852,
-          "se": 0.721567
+          "log_beta": -4.734975,
+          "se": 0.723859
         },
         "AmazonECS": {
           "accounts": "50-199",
-          "log_beta": -2.849737,
-          "se": 0.194153
+          "log_beta": -2.849767,
+          "se": 0.194165
         },
         "AmazonEFS": {
           "accounts": "200-999",
-          "log_beta": -2.659179,
-          "se": 0.243756
+          "log_beta": -2.659119,
+          "se": 0.243758
         },
         "AmazonES": {
           "accounts": "50-199",
-          "log_beta": -2.967852,
-          "se": 0.188864
+          "log_beta": -2.967884,
+          "se": 0.188854
         },
         "AmazonElastiCache": {
           "accounts": "50-199",
-          "log_beta": -3.304211,
-          "se": 0.400205
+          "log_beta": -3.30431,
+          "se": 0.400208
         },
         "AmazonFSx": {
           "accounts": "50-199",
-          "log_beta": -3.571965,
-          "se": 0.268656
+          "log_beta": -3.571945,
+          "se": 0.268677
         },
         "AmazonQuickSight": {
           "accounts": "50-199",
-          "log_beta": -4.748231,
-          "se": 0.688122
+          "log_beta": -4.748207,
+          "se": 0.688478
         },
         "AmazonRDS": {
           "accounts": "200-999",
-          "log_beta": -3.700263,
-          "se": 0.18201
+          "log_beta": -3.700288,
+          "se": 0.182016
         },
         "AmazonRedshift": {
           "accounts": "50-199",
-          "log_beta": -2.31104,
-          "se": 0.269528
+          "log_beta": -2.311053,
+          "se": 0.269466
         },
         "AmazonRoute53": {
           "accounts": "200-999",
-          "log_beta": -3.95776,
-          "se": 0.733026
+          "log_beta": -3.957613,
+          "se": 0.732716
         },
         "AmazonS3:archive": {
           "accounts": "50-199",
-          "log_beta": -3.807957,
-          "se": 1.290258
+          "log_beta": -3.82146,
+          "se": 1.275519
         },
         "AmazonS3:infrequent": {
           "accounts": "200-999",
-          "log_beta": -2.699717,
-          "se": 0.161816
+          "log_beta": -2.711492,
+          "se": 0.160519
         },
         "AmazonS3:instant-archive": {
           "accounts": "50-199",
-          "log_beta": -2.067638,
-          "se": 0.094297
+          "log_beta": -2.066827,
+          "se": 0.092711
         },
         "AmazonS3:storage": {
           "accounts": "200-999",
-          "log_beta": -3.832979,
-          "se": 0.039246
+          "log_beta": -3.828913,
+          "se": 0.039793
         },
         "AmazonSageMaker": {
           "accounts": "50-199",
-          "log_beta": -2.66081,
-          "se": 0.236506
+          "log_beta": -2.660775,
+          "se": 0.236542
         },
         "AmazonVPC": {
           "accounts": "200-999",
-          "log_beta": -3.198836,
-          "se": 0.188326
+          "log_beta": -3.198844,
+          "se": 0.188307
         }
       }
     },
@@ -398,374 +403,379 @@
       "regions": {
         "af-south-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 2.21686,
-          "se": 0.502967
+          "log_alpha": 2.216931,
+          "se": 0.502987
         },
         "ap-east-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 1.34847,
-          "se": 0.756391
+          "log_alpha": 1.348404,
+          "se": 0.756417
         },
         "ap-northeast-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.599682,
-          "se": 0.830902
+          "log_alpha": -0.599779,
+          "se": 0.830945
         },
         "ap-northeast-2@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.435338,
-          "se": 0.792977
+          "log_alpha": 0.435252,
+          "se": 0.793017
         },
         "ap-northeast-3@Other": {
           "accounts": "200-999",
-          "log_alpha": 1.125395,
-          "se": 0.833279
+          "log_alpha": 1.125306,
+          "se": 0.833332
         },
         "ap-south-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 1.638639,
-          "se": 0.447105
+          "log_alpha": 1.638659,
+          "se": 0.447143
         },
         "ap-south-2@Other": {
           "accounts": "200-999",
-          "log_alpha": 1.80165,
-          "se": 0.763431
+          "log_alpha": 1.801601,
+          "se": 0.763425
         },
         "ap-southeast-1": {
           "accounts": "10-49",
-          "log_alpha": 0.623275,
-          "se": 0.124168
+          "log_alpha": 0.624411,
+          "se": 0.125398
         },
         "ap-southeast-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.305781,
-          "se": 0.271097
+          "log_alpha": 0.30581,
+          "se": 0.271098
         },
         "ap-southeast-2": {
           "accounts": "10-49",
-          "log_alpha": 0.5971,
-          "se": 0.228564
+          "log_alpha": 0.595792,
+          "se": 0.22978
         },
         "ap-southeast-2@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.760137,
-          "se": 0.214675
+          "log_alpha": 0.760176,
+          "se": 0.214664
         },
         "ap-southeast-3@Other": {
           "accounts": "200-999",
-          "log_alpha": 1.759643,
-          "se": 0.738365
+          "log_alpha": 1.759614,
+          "se": 0.738326
         },
         "ap-southeast-4@Other": {
           "accounts": "200-999",
-          "log_alpha": 2.398103,
-          "se": 0.742211
+          "log_alpha": 2.398059,
+          "se": 0.742202
         },
         "ca-central-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -5.120949,
-          "se": 0.60081
+          "log_alpha": -5.120915,
+          "se": 0.60083
         },
         "eu-central-1": {
           "accounts": "50-199",
-          "log_alpha": -0.007992,
-          "se": 0.071239
+          "log_alpha": -0.005686,
+          "se": 0.073489
         },
         "eu-central-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.119537,
-          "se": 0.264587
+          "log_alpha": -0.119518,
+          "se": 0.264584
         },
         "eu-central-2@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.576139,
-          "se": 0.716547
+          "log_alpha": -0.576176,
+          "se": 0.71654
         },
         "eu-north-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -2.143972,
-          "se": 0.722058
+          "log_alpha": -2.144012,
+          "se": 0.721993
         },
         "eu-south-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.910333,
-          "se": 0.668237
+          "log_alpha": 0.910284,
+          "se": 0.668278
         },
         "eu-south-2@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.492155,
-          "se": 0.978876
+          "log_alpha": -0.492218,
+          "se": 0.978883
         },
         "eu-west-1": {
           "accounts": "200-999",
-          "log_alpha": 0.058311,
-          "se": 0.019603
+          "log_alpha": 0.059798,
+          "se": 0.020284
         },
         "eu-west-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.448022,
-          "se": 0.279457
+          "log_alpha": -0.447993,
+          "se": 0.27945
         },
         "eu-west-2": {
           "accounts": "10-49",
-          "log_alpha": -0.241089,
-          "se": 0.09589
+          "log_alpha": -0.239671,
+          "se": 0.095867
         },
         "eu-west-2@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.325415,
-          "se": 0.296581
+          "log_alpha": -0.325378,
+          "se": 0.296575
         },
         "eu-west-3": {
           "accounts": "50-199",
-          "log_alpha": -0.91169,
-          "se": 0.161399
+          "log_alpha": -0.956859,
+          "se": 0.190401
         },
         "eu-west-3@Other": {
           "accounts": "200-999",
-          "log_alpha": -1.090413,
-          "se": 0.315896
+          "log_alpha": -1.090406,
+          "se": 0.315871
         },
         "il-central-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 1.28011,
-          "se": 0.794363
+          "log_alpha": 1.280054,
+          "se": 0.794361
         },
         "me-central-1@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.631711,
-          "se": 0.766714
+          "log_alpha": 0.631667,
+          "se": 0.766693
         },
         "sa-east-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -2.14111,
-          "se": 0.443537
+          "log_alpha": -2.141071,
+          "se": 0.443556
         },
         "us-east-1": {
           "accounts": "10-49",
-          "log_alpha": -0.114483,
-          "se": 0.063366
+          "log_alpha": -0.114197,
+          "se": 0.064589
         },
         "us-east-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.803,
-          "se": 0.455619
+          "log_alpha": -0.802986,
+          "se": 0.45567
         },
         "us-east-2": {
           "accounts": "10-49",
-          "log_alpha": 0.091427,
-          "se": 0.163861
+          "log_alpha": 0.092378,
+          "se": 0.164378
         },
         "us-east-2@Other": {
           "accounts": "200-999",
-          "log_alpha": 0.436293,
-          "se": 0.322559
+          "log_alpha": 0.436143,
+          "se": 0.322484
         },
         "us-west-1@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.340391,
-          "se": 0.668671
+          "log_alpha": -0.340338,
+          "se": 0.668726
         },
         "us-west-2": {
           "accounts": "10-49",
-          "log_alpha": -0.500377,
-          "se": 0.136756
+          "log_alpha": -0.498257,
+          "se": 0.13456
         },
         "us-west-2@Other": {
           "accounts": "200-999",
-          "log_alpha": -0.761661,
-          "se": 0.568722
+          "log_alpha": -0.761543,
+          "se": 0.568786
         }
       },
       "services": {
         "AWSCertificateManager": {
           "accounts": "50-199",
-          "log_beta": -1.028497,
-          "se": 1.346896
+          "log_beta": -1.028996,
+          "se": 1.346738
         },
         "AWSCloudTrail": {
           "accounts": "50-199",
-          "log_beta": -2.12005,
-          "se": 0.853466
+          "log_beta": -2.11991,
+          "se": 0.853457
         },
         "AWSGlue": {
           "accounts": "200-999",
-          "log_beta": -3.218022,
-          "se": 0.448448
+          "log_beta": -3.21806,
+          "se": 0.4485
         },
         "AWSLambda": {
           "accounts": "200-999",
-          "log_beta": -1.475681,
-          "se": 0.330358
+          "log_beta": -1.4757,
+          "se": 0.330352
         },
         "AmazonAppStream": {
           "accounts": "10-49",
-          "log_beta": -3.086723,
-          "se": 0.46618
+          "log_beta": -3.086684,
+          "se": 0.465971
         },
         "AmazonAthena": {
           "accounts": "200-999",
-          "log_beta": -1.280391,
-          "se": 0.367742
+          "log_beta": -1.28043,
+          "se": 0.367727
         },
         "AmazonBedrock/eu-central-1": {
           "accounts": "10-49",
           "global_only": true,
-          "log_beta": 0.070158,
-          "se": 0.124318
+          "log_beta": 0.070161,
+          "se": 0.124603
         },
         "AmazonBedrock/eu-west-1": {
           "accounts": "50-199",
           "global_only": true,
-          "log_beta": 3.137439,
-          "se": 0.146594
+          "log_beta": 3.13744,
+          "se": 0.146605
         },
         "AmazonBedrock/other-regions": {
           "accounts": "10-49",
           "global_only": true,
-          "log_beta": 3.827282,
-          "se": 0.891585
+          "log_beta": 3.827491,
+          "se": 0.890592
         },
         "AmazonCloudFront": {
           "accounts": "200-999",
           "global_only": true,
-          "log_beta": -3.893315,
-          "se": 0.639553
+          "log_beta": -3.893316,
+          "se": 0.639555
         },
         "AmazonCloudWatch": {
           "accounts": "200-999",
-          "log_beta": -4.148412,
-          "se": 0.720115
+          "log_beta": -4.148395,
+          "se": 0.719814
         },
         "AmazonDynamoDB": {
           "accounts": "200-999",
-          "log_beta": -1.248715,
-          "se": 0.327283
+          "log_beta": -1.248732,
+          "se": 0.327272
         },
         "AmazonEC2:accelerated": {
           "accounts": "10-49",
-          "log_beta": -2.81375,
-          "se": 0.266333
+          "log_beta": -2.814347,
+          "se": 0.264613
         },
         "AmazonEC2:compute": {
           "accounts": "200-999",
-          "log_beta": -3.458308,
-          "se": 0.124623
+          "log_beta": -3.4733,
+          "se": 0.126644
         },
         "AmazonEC2:compute-c": {
           "accounts": "50-199",
-          "log_beta": -3.053237,
-          "se": 0.092732
+          "log_beta": -3.054024,
+          "se": 0.093158
         },
         "AmazonEC2:compute-graviton": {
           "accounts": "50-199",
-          "log_beta": -3.570913,
-          "se": 0.115658
+          "log_beta": -3.571902,
+          "se": 0.115144
         },
         "AmazonEC2:compute-pg": {
           "accounts": "10-49",
-          "log_beta": -4.198205,
-          "se": 0.667823
+          "log_beta": -4.173025,
+          "se": 0.649578
         },
         "AmazonEC2:compute-r": {
           "accounts": "200-999",
-          "log_beta": -3.145977,
-          "se": 0.079364
+          "log_beta": -3.146694,
+          "se": 0.08017
         },
         "AmazonEC2:compute-storage-xen": {
           "accounts": "50-199",
-          "log_beta": -3.163353,
-          "se": 0.077709
+          "log_beta": -3.16303,
+          "se": 0.0771
         },
         "AmazonEC2:ebs@Other": {
           "accounts": "200-999",
-          "log_beta": -4.475326,
-          "se": 0.391569
+          "log_beta": -4.475446,
+          "se": 0.39155
         },
         "AmazonEC2:highmem": {
           "accounts": "10-49",
-          "log_beta": -3.390081,
-          "se": 0.06723
+          "log_beta": -3.391753,
+          "se": 0.067712
+        },
+        "AmazonEC2:other-instances": {
+          "accounts": "<10",
+          "log_beta": -3.147845,
+          "se": 0.747358
         },
         "AmazonECS": {
           "accounts": "50-199",
-          "log_beta": -2.07615,
-          "se": 0.305324
+          "log_beta": -2.076188,
+          "se": 0.305307
         },
         "AmazonEFS": {
           "accounts": "200-999",
-          "log_beta": -2.548353,
-          "se": 0.397522
+          "log_beta": -2.548294,
+          "se": 0.397419
         },
         "AmazonES": {
           "accounts": "50-199",
-          "log_beta": -2.425157,
-          "se": 0.319345
+          "log_beta": -2.425234,
+          "se": 0.319324
         },
         "AmazonElastiCache": {
           "accounts": "50-199",
-          "log_beta": -2.780171,
-          "se": 0.808405
+          "log_beta": -2.780379,
+          "se": 0.808857
         },
         "AmazonFSx": {
           "accounts": "50-199",
-          "log_beta": -3.054978,
-          "se": 0.411316
+          "log_beta": -3.054981,
+          "se": 0.411265
         },
         "AmazonQuickSight": {
           "accounts": "50-199",
-          "log_beta": -4.269084,
-          "se": 0.743631
+          "log_beta": -4.269044,
+          "se": 0.743735
         },
         "AmazonRDS": {
           "accounts": "200-999",
-          "log_beta": -3.134322,
-          "se": 0.301837
+          "log_beta": -3.134346,
+          "se": 0.301841
         },
         "AmazonRedshift": {
           "accounts": "50-199",
-          "log_beta": -1.948436,
-          "se": 0.369782
+          "log_beta": -1.948474,
+          "se": 0.369803
         },
         "AmazonRoute53": {
           "accounts": "200-999",
-          "log_beta": -2.771951,
-          "se": 0.381893
+          "log_beta": -2.771896,
+          "se": 0.381771
         },
         "AmazonS3:archive": {
           "accounts": "50-199",
-          "log_beta": -2.615931,
-          "se": 1.268833
+          "log_beta": -2.608591,
+          "se": 1.292579
         },
         "AmazonS3:infrequent": {
           "accounts": "200-999",
-          "log_beta": -2.276676,
-          "se": 0.129821
+          "log_beta": -2.273003,
+          "se": 0.131054
         },
         "AmazonS3:instant-archive": {
           "accounts": "50-199",
-          "log_beta": -1.612831,
-          "se": 0.073169
+          "log_beta": -1.615013,
+          "se": 0.073261
         },
         "AmazonS3:storage": {
           "accounts": "200-999",
-          "log_beta": -3.332891,
-          "se": 0.035882
+          "log_beta": -3.334977,
+          "se": 0.035907
         },
         "AmazonSageMaker": {
           "accounts": "50-199",
-          "log_beta": -1.969088,
-          "se": 0.380946
+          "log_beta": -1.969052,
+          "se": 0.380824
         },
         "AmazonVPC": {
           "accounts": "200-999",
-          "log_beta": -2.408708,
-          "se": 0.279951
+          "log_beta": -2.408728,
+          "se": 0.279949
         }
       }
     }
   },
-  "script_version": "0.3.15",
+  "script_version": "0.3.20",
   "window": {
     "end": "2026-10",
     "months": 12,
