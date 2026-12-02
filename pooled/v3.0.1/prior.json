@@ -14,459 +14,465 @@
       },
       "regions": {
         "af-south-1@Other": {
-          "log_alpha": 1.971298,
+          "log_alpha": 1.97135,
           "n": 1,
-          "se": 0.465794,
+          "se": 0.465795,
           "tau": 0.02
         },
         "ap-east-1@Other": {
-          "log_alpha": 0.591393,
+          "log_alpha": 0.591374,
           "n": 1,
-          "se": 0.625532,
+          "se": 0.625584,
           "tau": 0.02
         },
         "ap-northeast-1@Other": {
-          "log_alpha": -1.048135,
+          "log_alpha": -1.048181,
           "n": 1,
-          "se": 0.688065,
+          "se": 0.688113,
           "tau": 0.02
         },
         "ap-northeast-2@Other": {
-          "log_alpha": -0.086315,
+          "log_alpha": -0.086353,
           "n": 1,
-          "se": 0.65409,
+          "se": 0.654139,
           "tau": 0.02
         },
         "ap-northeast-3@Other": {
-          "log_alpha": 0.687914,
+          "log_alpha": 0.687873,
           "n": 1,
-          "se": 0.703148,
+          "se": 0.703197,
           "tau": 0.02
         },
         "ap-south-1@Other": {
-          "log_alpha": 1.560462,
+          "log_alpha": 1.560459,
           "n": 1,
-          "se": 0.341252,
+          "se": 0.341301,
           "tau": 0.02
         },
         "ap-south-2@Other": {
-          "log_alpha": 1.44289,
+          "log_alpha": 1.442899,
           "n": 1,
-          "se": 0.525576,
+          "se": 0.52573,
           "tau": 0.02
         },
         "ap-southeast-1": {
-          "log_alpha": 0.225769,
+          "log_alpha": 0.226826,
           "n": 1,
-          "se": 0.116513,
+          "se": 0.117117,
           "tau": 0.02
         },
         "ap-southeast-1@Other": {
-          "log_alpha": 0.096527,
+          "log_alpha": 0.096542,
           "n": 1,
-          "se": 0.174191,
+          "se": 0.174197,
           "tau": 0.02
         },
         "ap-southeast-2": {
-          "log_alpha": -0.546605,
+          "log_alpha": -0.536362,
           "n": 1,
-          "se": 0.471934,
+          "se": 0.471089,
           "tau": 0.02
         },
         "ap-southeast-2@Other": {
-          "log_alpha": 0.420453,
+          "log_alpha": 0.420467,
           "n": 1,
-          "se": 0.143007,
+          "se": 0.143009,
           "tau": 0.02
         },
         "ap-southeast-3@Other": {
-          "log_alpha": 1.099921,
+          "log_alpha": 1.099946,
           "n": 1,
-          "se": 0.608823,
+          "se": 0.608872,
           "tau": 0.02
         },
         "ap-southeast-4@Other": {
-          "log_alpha": 1.679357,
+          "log_alpha": 1.679367,
           "n": 1,
-          "se": 0.598082,
+          "se": 0.59817,
           "tau": 0.02
         },
         "ca-central-1@Other": {
-          "log_alpha": -0.602724,
+          "log_alpha": -0.602703,
           "n": 1,
-          "se": 0.519719,
+          "se": 0.519733,
           "tau": 0.02
         },
         "eu-central-1": {
-          "log_alpha": -0.109759,
+          "log_alpha": -0.11371,
           "n": 1,
-          "se": 0.07077,
+          "se": 0.072069,
           "tau": 0.02
         },
         "eu-central-1@Other": {
-          "log_alpha": -0.027564,
+          "log_alpha": -0.027569,
           "n": 1,
-          "se": 0.171939,
+          "se": 0.171956,
           "tau": 0.02
         },
         "eu-central-2@Other": {
-          "log_alpha": -0.440737,
+          "log_alpha": -0.440723,
           "n": 1,
-          "se": 0.614245,
+          "se": 0.61429,
           "tau": 0.02
         },
         "eu-north-1@Other": {
-          "log_alpha": -0.871848,
+          "log_alpha": -0.871699,
           "n": 1,
-          "se": 0.564925,
+          "se": 0.564952,
           "tau": 0.02
         },
         "eu-south-1@Other": {
-          "log_alpha": 0.786529,
+          "log_alpha": 0.786507,
           "n": 1,
-          "se": 0.56882,
+          "se": 0.568861,
           "tau": 0.02
         },
         "eu-south-2@Other": {
-          "log_alpha": 0.27348,
+          "log_alpha": 0.27345,
           "n": 1,
-          "se": 1.067317,
+          "se": 1.067381,
           "tau": 0.02
         },
         "eu-west-1": {
-          "log_alpha": 0.031019,
+          "log_alpha": 0.028437,
           "n": 1,
-          "se": 0.025957,
+          "se": 0.027575,
           "tau": 0.02
         },
         "eu-west-1@Other": {
-          "log_alpha": -0.31859,
+          "log_alpha": -0.318584,
           "n": 1,
-          "se": 0.161689,
+          "se": 0.161709,
           "tau": 0.02
         },
         "eu-west-2": {
-          "log_alpha": 0.013972,
+          "log_alpha": 0.022383,
           "n": 1,
-          "se": 0.127056,
+          "se": 0.126554,
           "tau": 0.02
         },
         "eu-west-2@Other": {
-          "log_alpha": 0.126046,
+          "log_alpha": 0.12606,
           "n": 1,
-          "se": 0.224979,
+          "se": 0.225025,
           "tau": 0.02
         },
         "eu-west-3": {
-          "log_alpha": -0.026259,
+          "log_alpha": -0.003035,
           "n": 1,
-          "se": 0.177286,
+          "se": 0.243066,
           "tau": 0.02
         },
         "eu-west-3@Other": {
-          "log_alpha": -0.109344,
+          "log_alpha": -0.109352,
           "n": 1,
-          "se": 0.169747,
+          "se": 0.169733,
           "tau": 0.02
         },
         "il-central-1@Other": {
-          "log_alpha": 0.939199,
+          "log_alpha": 0.939201,
           "n": 1,
-          "se": 0.643215,
+          "se": 0.643268,
           "tau": 0.02
         },
         "me-central-1@Other": {
-          "log_alpha": 0.361424,
+          "log_alpha": 0.361432,
           "n": 1,
-          "se": 0.632549,
+          "se": 0.632597,
           "tau": 0.02
         },
         "sa-east-1@Other": {
-          "log_alpha": -1.184069,
+          "log_alpha": -1.184062,
           "n": 1,
-          "se": 0.417288,
+          "se": 0.417273,
           "tau": 0.02
         },
         "us-east-1": {
-          "log_alpha": -0.304108,
+          "log_alpha": -0.30103,
           "n": 1,
-          "se": 0.073318,
+          "se": 0.073635,
           "tau": 0.02
         },
         "us-east-1@Other": {
-          "log_alpha": -0.694918,
+          "log_alpha": -0.694975,
           "n": 1,
-          "se": 0.258776,
+          "se": 0.258781,
           "tau": 0.02
         },
         "us-east-2": {
-          "log_alpha": -0.160704,
+          "log_alpha": -0.161097,
           "n": 1,
-          "se": 0.144605,
+          "se": 0.145019,
           "tau": 0.02
         },
         "us-east-2@Other": {
-          "log_alpha": 0.325792,
+          "log_alpha": 0.325672,
           "n": 1,
-          "se": 0.225191,
+          "se": 0.22519,
           "tau": 0.02
         },
         "us-west-1@Other": {
-          "log_alpha": 0.011278,
+          "log_alpha": 0.011307,
           "n": 1,
-          "se": 0.654953,
+          "se": 0.654981,
           "tau": 0.02
         },
         "us-west-2": {
-          "log_alpha": -0.713067,
+          "log_alpha": -0.717129,
           "n": 1,
-          "se": 0.15125,
+          "se": 0.149496,
           "tau": 0.02
         },
         "us-west-2@Other": {
-          "log_alpha": -0.661292,
+          "log_alpha": -0.661273,
           "n": 1,
-          "se": 0.249239,
+          "se": 0.249161,
           "tau": 0.02
         }
       },
       "services": {
         "AWSCertificateManager": {
-          "log_beta": -2.617401,
+          "log_beta": -2.618037,
           "n": 1,
-          "se": 1.340269,
+          "se": 1.339971,
           "tau": 0.15
         },
         "AWSCloudTrail": {
-          "log_beta": -2.55661,
+          "log_beta": -2.556522,
           "n": 1,
-          "se": 0.724575,
+          "se": 0.724588,
           "tau": 0.15
         },
         "AWSGlue": {
-          "log_beta": -4.146217,
+          "log_beta": -4.146237,
           "n": 1,
-          "se": 0.689151,
+          "se": 0.689442,
           "tau": 0.15
         },
         "AWSLambda": {
-          "log_beta": -2.242323,
+          "log_beta": -2.242325,
           "n": 1,
-          "se": 0.265187,
+          "se": 0.265199,
           "tau": 0.15
         },
         "AmazonAppStream": {
-          "log_beta": -3.539953,
+          "log_beta": -3.53993,
           "n": 1,
-          "se": 0.286705,
+          "se": 0.286689,
           "tau": 0.15
         },
         "AmazonAthena": {
-          "log_beta": -2.053634,
+          "log_beta": -2.053644,
           "n": 1,
-          "se": 0.315188,
+          "se": 0.315252,
           "tau": 0.15
         },
         "AmazonBedrock/eu-central-1": {
           "global_only": true,
-          "log_beta": -0.835202,
+          "log_beta": -0.835196,
           "n": 1,
-          "se": 0.21146,
+          "se": 0.211754,
           "tau": 0.15
         },
         "AmazonBedrock/eu-west-1": {
           "global_only": true,
-          "log_beta": 2.256886,
+          "log_beta": 2.256887,
           "n": 1,
-          "se": 0.231937,
+          "se": 0.231952,
           "tau": 0.15
         },
         "AmazonBedrock/other-regions": {
           "global_only": true,
-          "log_beta": 2.690191,
+          "log_beta": 2.690511,
           "n": 1,
-          "se": 0.676536,
+          "se": 0.675025,
           "tau": 0.15
         },
         "AmazonCloudFront": {
           "global_only": true,
-          "log_beta": -4.679769,
+          "log_beta": -4.679768,
           "n": 1,
-          "se": 0.52799,
+          "se": 0.527991,
           "tau": 0.15
         },
         "AmazonCloudWatch": {
-          "log_beta": -4.5994,
+          "log_beta": -4.599356,
           "n": 1,
-          "se": 0.470148,
+          "se": 0.47015,
           "tau": 0.15
         },
         "AmazonDynamoDB": {
           "log_beta": -1.761702,
           "n": 1,
-          "se": 0.23833,
+          "se": 0.238349,
           "tau": 0.15
         },
         "AmazonEC2:accelerated": {
-          "log_beta": -3.177676,
+          "log_beta": -3.170305,
           "n": 1,
-          "se": 0.298056,
+          "se": 0.303961,
           "tau": 0.15
         },
         "AmazonEC2:compute": {
-          "log_beta": -4.082977,
+          "log_beta": -4.040885,
           "n": 1,
-          "se": 0.218755,
+          "se": 0.22045,
           "tau": 0.15
         },
         "AmazonEC2:compute-c": {
-          "log_beta": -3.837758,
+          "log_beta": -3.847751,
           "n": 1,
-          "se": 0.249413,
+          "se": 0.254981,
           "tau": 0.15
         },
         "AmazonEC2:compute-graviton": {
-          "log_beta": -3.959431,
+          "log_beta": -3.961098,
           "n": 1,
-          "se": 0.179712,
+          "se": 0.179613,
           "tau": 0.15
         },
         "AmazonEC2:compute-r": {
-          "log_beta": -3.729091,
+          "log_beta": -3.728427,
           "n": 1,
-          "se": 0.166283,
+          "se": 0.166923,
           "tau": 0.15
         },
         "AmazonEC2:compute-storage": {
-          "log_beta": -3.147585,
+          "log_beta": -3.146115,
           "n": 1,
-          "se": 0.382111,
+          "se": 0.38202,
           "tau": 0.15
         },
         "AmazonEC2:compute-storage-xen": {
-          "log_beta": -3.082699,
+          "log_beta": -3.082572,
           "n": 1,
-          "se": 0.163129,
+          "se": 0.163415,
           "tau": 0.15
         },
         "AmazonEC2:ebs": {
-          "log_beta": -4.580811,
+          "log_beta": -4.597182,
           "n": 1,
-          "se": 0.457627,
+          "se": 0.464195,
           "tau": 0.15
         },
         "AmazonEC2:ebs@Other": {
-          "log_beta": -5.306647,
+          "log_beta": -5.306729,
           "n": 1,
-          "se": 0.390748,
+          "se": 0.390817,
           "tau": 0.15
         },
         "AmazonEC2:highmem": {
-          "log_beta": -3.846068,
+          "log_beta": -3.841967,
           "n": 1,
-          "se": 0.160706,
+          "se": 0.16107,
+          "tau": 0.15
+        },
+        "AmazonEC2:other-instances": {
+          "log_beta": -4.312315,
+          "n": 1,
+          "se": 0.391198,
           "tau": 0.15
         },
         "AmazonEC2:snapshot@Other": {
-          "log_beta": -4.988257,
+          "log_beta": -4.988512,
           "n": 1,
-          "se": 0.823464,
+          "se": 0.824417,
           "tau": 0.15
         },
         "AmazonEC2:xen": {
-          "log_beta": -4.738852,
+          "log_beta": -4.734975,
           "n": 1,
-          "se": 0.736993,
+          "se": 0.739237,
           "tau": 0.15
         },
         "AmazonECS": {
-          "log_beta": -2.849737,
+          "log_beta": -2.849767,
           "n": 1,
-          "se": 0.245347,
+          "se": 0.245357,
           "tau": 0.15
         },
         "AmazonEFS": {
-          "log_beta": -2.659179,
+          "log_beta": -2.659119,
           "n": 1,
-          "se": 0.286211,
+          "se": 0.286213,
           "tau": 0.15
         },
         "AmazonES": {
-          "log_beta": -2.967852,
+          "log_beta": -2.967884,
           "n": 1,
-          "se": 0.241184,
+          "se": 0.241176,
           "tau": 0.15
         },
         "AmazonElastiCache": {
-          "log_beta": -3.304211,
+          "log_beta": -3.30431,
           "n": 1,
-          "se": 0.427392,
+          "se": 0.427395,
           "tau": 0.15
         },
         "AmazonFSx": {
-          "log_beta": -3.571965,
+          "log_beta": -3.571945,
           "n": 1,
-          "se": 0.307695,
+          "se": 0.307713,
           "tau": 0.15
         },
         "AmazonQuickSight": {
-          "log_beta": -4.748231,
+          "log_beta": -4.748207,
           "n": 1,
-          "se": 0.704281,
+          "se": 0.704629,
           "tau": 0.15
         },
         "AmazonRDS": {
-          "log_beta": -3.700263,
+          "log_beta": -3.700288,
           "n": 1,
-          "se": 0.235855,
+          "se": 0.23586,
           "tau": 0.15
         },
         "AmazonRedshift": {
-          "log_beta": -2.31104,
+          "log_beta": -2.311053,
           "n": 1,
-          "se": 0.308456,
+          "se": 0.308402,
           "tau": 0.15
         },
         "AmazonRoute53": {
-          "log_beta": -3.95776,
+          "log_beta": -3.957613,
           "n": 1,
-          "se": 0.748216,
+          "se": 0.747912,
           "tau": 0.15
         },
         "AmazonS3:archive": {
-          "log_beta": -3.807957,
+          "log_beta": -3.82146,
           "n": 1,
-          "se": 1.298948,
+          "se": 1.284309,
           "tau": 0.15
         },
         "AmazonS3:infrequent": {
-          "log_beta": -2.699717,
+          "log_beta": -2.711492,
           "n": 1,
-          "se": 0.220645,
+          "se": 0.219696,
           "tau": 0.15
         },
         "AmazonS3:instant-archive": {
-          "log_beta": -2.067638,
+          "log_beta": -2.066827,
           "n": 1,
-          "se": 0.177178,
+          "se": 0.176339,
           "tau": 0.15
         },
         "AmazonS3:storage": {
-          "log_beta": -3.832979,
+          "log_beta": -3.828913,
           "n": 1,
-          "se": 0.155049,
+          "se": 0.155189,
           "tau": 0.15
         },
         "AmazonSageMaker": {
-          "log_beta": -2.66081,
+          "log_beta": -2.660775,
           "n": 1,
-          "se": 0.280063,
+          "se": 0.280093,
           "tau": 0.15
         },
         "AmazonVPC": {
-          "log_beta": -3.198836,
+          "log_beta": -3.198844,
           "n": 1,
-          "se": 0.240763,
+          "se": 0.240748,
           "tau": 0.15
         }
       }
@@ -479,441 +485,447 @@
       },
       "regions": {
         "af-south-1@Other": {
-          "log_alpha": 2.21686,
+          "log_alpha": 2.216931,
           "n": 1,
-          "se": 0.503364,
+          "se": 0.503384,
           "tau": 0.02
         },
         "ap-east-1@Other": {
-          "log_alpha": 1.34847,
+          "log_alpha": 1.348404,
           "n": 1,
-          "se": 0.756655,
+          "se": 0.756681,
           "tau": 0.02
         },
         "ap-northeast-1@Other": {
-          "log_alpha": -0.599682,
+          "log_alpha": -0.599779,
           "n": 1,
-          "se": 0.831143,
+          "se": 0.831186,
           "tau": 0.02
         },
         "ap-northeast-2@Other": {
-          "log_alpha": 0.435338,
+          "log_alpha": 0.435252,
           "n": 1,
-          "se": 0.793229,
+          "se": 0.793269,
           "tau": 0.02
         },
         "ap-northeast-3@Other": {
-          "log_alpha": 1.125395,
+          "log_alpha": 1.125306,
           "n": 1,
-          "se": 0.833519,
+          "se": 0.833572,
           "tau": 0.02
         },
         "ap-south-1@Other": {
-          "log_alpha": 1.638639,
+          "log_alpha": 1.638659,
           "n": 1,
-          "se": 0.447552,
+          "se": 0.44759,
           "tau": 0.02
         },
         "ap-south-2@Other": {
-          "log_alpha": 1.80165,
+          "log_alpha": 1.801601,
           "n": 1,
-          "se": 0.763693,
+          "se": 0.763687,
           "tau": 0.02
         },
         "ap-southeast-1": {
-          "log_alpha": 0.623275,
+          "log_alpha": 0.624411,
           "n": 1,
-          "se": 0.125768,
+          "se": 0.126983,
           "tau": 0.02
         },
         "ap-southeast-1@Other": {
-          "log_alpha": 0.305781,
+          "log_alpha": 0.30581,
           "n": 1,
-          "se": 0.271834,
+          "se": 0.271835,
           "tau": 0.02
         },
         "ap-southeast-2": {
-          "log_alpha": 0.5971,
+          "log_alpha": 0.595792,
           "n": 1,
-          "se": 0.229437,
+          "se": 0.230649,
           "tau": 0.02
         },
         "ap-southeast-2@Other": {
-          "log_alpha": 0.760137,
+          "log_alpha": 0.760176,
           "n": 1,
-          "se": 0.215605,
+          "se": 0.215594,
           "tau": 0.02
         },
         "ap-southeast-3@Other": {
-          "log_alpha": 1.759643,
+          "log_alpha": 1.759614,
           "n": 1,
-          "se": 0.738636,
+          "se": 0.738597,
           "tau": 0.02
         },
         "ap-southeast-4@Other": {
-          "log_alpha": 2.398103,
+          "log_alpha": 2.398059,
           "n": 1,
-          "se": 0.74248,
+          "se": 0.742471,
           "tau": 0.02
         },
         "ca-central-1@Other": {
-          "log_alpha": -5.120949,
+          "log_alpha": -5.120915,
           "n": 1,
-          "se": 0.601143,
+          "se": 0.601163,
           "tau": 0.02
         },
         "eu-central-1": {
-          "log_alpha": -0.007992,
+          "log_alpha": -0.005686,
           "n": 1,
-          "se": 0.073993,
+          "se": 0.076162,
           "tau": 0.02
         },
         "eu-central-1@Other": {
-          "log_alpha": -0.119537,
+          "log_alpha": -0.119518,
           "n": 1,
-          "se": 0.265342,
+          "se": 0.265339,
           "tau": 0.02
         },
         "eu-central-2@Other": {
-          "log_alpha": -0.576139,
+          "log_alpha": -0.576176,
           "n": 1,
-          "se": 0.716826,
+          "se": 0.716819,
           "tau": 0.02
         },
         "eu-north-1@Other": {
-          "log_alpha": -2.143972,
+          "log_alpha": -2.144012,
           "n": 1,
-          "se": 0.722335,
+          "se": 0.72227,
           "tau": 0.02
         },
         "eu-south-1@Other": {
-          "log_alpha": 0.910333,
+          "log_alpha": 0.910284,
           "n": 1,
-          "se": 0.668536,
+          "se": 0.668577,
           "tau": 0.02
         },
         "eu-south-2@Other": {
-          "log_alpha": -0.492155,
+          "log_alpha": -0.492218,
           "n": 1,
-          "se": 0.97908,
+          "se": 0.979087,
           "tau": 0.02
         },
         "eu-west-1": {
-          "log_alpha": 0.058311,
+          "log_alpha": 0.059798,
           "n": 1,
-          "se": 0.028005,
+          "se": 0.028486,
           "tau": 0.02
         },
         "eu-west-1@Other": {
-          "log_alpha": -0.448022,
+          "log_alpha": -0.447993,
           "n": 1,
-          "se": 0.280172,
+          "se": 0.280165,
           "tau": 0.02
         },
         "eu-west-2": {
-          "log_alpha": -0.241089,
+          "log_alpha": -0.239671,
           "n": 1,
-          "se": 0.097954,
+          "se": 0.097931,
           "tau": 0.02
         },
         "eu-west-2@Other": {
-          "log_alpha": -0.325415,
+          "log_alpha": -0.325378,
           "n": 1,
-          "se": 0.297255,
+          "se": 0.297249,
           "tau": 0.02
         },
         "eu-west-3": {
-          "log_alpha": -0.91169,
+          "log_alpha": -0.956859,
           "n": 1,
-          "se": 0.162633,
+          "se": 0.191449,
           "tau": 0.02
         },
         "eu-west-3@Other": {
-          "log_alpha": -1.090413,
+          "log_alpha": -1.090406,
           "n": 1,
-          "se": 0.316528,
+          "se": 0.316504,
           "tau": 0.02
         },
         "il-central-1@Other": {
-          "log_alpha": 1.28011,
+          "log_alpha": 1.280054,
           "n": 1,
-          "se": 0.794615,
+          "se": 0.794613,
           "tau": 0.02
         },
         "me-central-1@Other": {
-          "log_alpha": 0.631711,
+          "log_alpha": 0.631667,
           "n": 1,
-          "se": 0.766975,
+          "se": 0.766954,
           "tau": 0.02
         },
         "sa-east-1@Other": {
-          "log_alpha": -2.14111,
+          "log_alpha": -2.141071,
           "n": 1,
-          "se": 0.443988,
+          "se": 0.444007,
           "tau": 0.02
         },
         "us-east-1": {
-          "log_alpha": -0.114483,
+          "log_alpha": -0.114197,
           "n": 1,
-          "se": 0.066447,
+          "se": 0.067615,
           "tau": 0.02
         },
         "us-east-1@Other": {
-          "log_alpha": -0.803,
+          "log_alpha": -0.802986,
           "n": 1,
-          "se": 0.456058,
+          "se": 0.456109,
           "tau": 0.02
         },
         "us-east-2": {
-          "log_alpha": 0.091427,
+          "log_alpha": 0.092378,
           "n": 1,
-          "se": 0.165077,
+          "se": 0.16559,
           "tau": 0.02
         },
         "us-east-2@Other": {
-          "log_alpha": 0.436293,
+          "log_alpha": 0.436143,
           "n": 1,
-          "se": 0.323178,
+          "se": 0.323104,
           "tau": 0.02
         },
         "us-west-1@Other": {
-          "log_alpha": -0.340391,
+          "log_alpha": -0.340338,
           "n": 1,
-          "se": 0.66897,
+          "se": 0.669025,
           "tau": 0.02
         },
         "us-west-2": {
-          "log_alpha": -0.500377,
+          "log_alpha": -0.498257,
           "n": 1,
-          "se": 0.138211,
+          "se": 0.136038,
           "tau": 0.02
         },
         "us-west-2@Other": {
-          "log_alpha": -0.761661,
+          "log_alpha": -0.761543,
           "n": 1,
-          "se": 0.569074,
+          "se": 0.569138,
           "tau": 0.02
         }
       },
       "services": {
         "AWSCertificateManager": {
-          "log_beta": -1.028497,
+          "log_beta": -1.028996,
           "n": 1,
-          "se": 1.355223,
+          "se": 1.355066,
           "tau": 0.15
         },
         "AWSCloudTrail": {
-          "log_beta": -2.12005,
+          "log_beta": -2.11991,
           "n": 1,
-          "se": 0.866547,
+          "se": 0.866538,
           "tau": 0.15
         },
         "AWSGlue": {
-          "log_beta": -3.218022,
+          "log_beta": -3.21806,
           "n": 1,
-          "se": 0.47287,
+          "se": 0.472919,
           "tau": 0.15
         },
         "AWSLambda": {
-          "log_beta": -1.475681,
+          "log_beta": -1.4757,
           "n": 1,
-          "se": 0.362817,
+          "se": 0.362812,
           "tau": 0.15
         },
         "AmazonAppStream": {
-          "log_beta": -3.086723,
+          "log_beta": -3.086684,
           "n": 1,
-          "se": 0.489718,
+          "se": 0.489519,
           "tau": 0.15
         },
         "AmazonAthena": {
-          "log_beta": -1.280391,
+          "log_beta": -1.28043,
           "n": 1,
-          "se": 0.397158,
+          "se": 0.397144,
           "tau": 0.15
         },
         "AmazonBedrock/eu-central-1": {
           "global_only": true,
-          "log_beta": 0.070158,
+          "log_beta": 0.070161,
           "n": 1,
-          "se": 0.19482,
+          "se": 0.195002,
           "tau": 0.15
         },
         "AmazonBedrock/eu-west-1": {
           "global_only": true,
-          "log_beta": 3.137439,
+          "log_beta": 3.13744,
           "n": 1,
-          "se": 0.209737,
+          "se": 0.209745,
           "tau": 0.15
         },
         "AmazonBedrock/other-regions": {
           "global_only": true,
-          "log_beta": 3.827282,
+          "log_beta": 3.827491,
           "n": 1,
-          "se": 0.904115,
+          "se": 0.903136,
           "tau": 0.15
         },
         "AmazonCloudFront": {
           "global_only": true,
-          "log_beta": -3.893315,
+          "log_beta": -3.893316,
           "n": 1,
-          "se": 0.656908,
+          "se": 0.65691,
           "tau": 0.15
         },
         "AmazonCloudWatch": {
-          "log_beta": -4.148412,
+          "log_beta": -4.148395,
           "n": 1,
-          "se": 0.735572,
+          "se": 0.735277,
           "tau": 0.15
         },
         "AmazonDynamoDB": {
-          "log_beta": -1.248715,
+          "log_beta": -1.248732,
           "n": 1,
-          "se": 0.36002,
+          "se": 0.36001,
           "tau": 0.15
         },
         "AmazonEC2:accelerated": {
-          "log_beta": -2.81375,
+          "log_beta": -2.814347,
           "n": 1,
-          "se": 0.305669,
+          "se": 0.304171,
           "tau": 0.15
         },
         "AmazonEC2:compute": {
-          "log_beta": -3.458308,
+          "log_beta": -3.4733,
           "n": 1,
-          "se": 0.195015,
+          "se": 0.196313,
           "tau": 0.15
         },
         "AmazonEC2:compute-c": {
-          "log_beta": -3.053237,
+          "log_beta": -3.054024,
           "n": 1,
-          "se": 0.17635,
+          "se": 0.176574,
           "tau": 0.15
         },
         "AmazonEC2:compute-graviton": {
-          "log_beta": -3.570913,
+          "log_beta": -3.571902,
           "n": 1,
-          "se": 0.189412,
+          "se": 0.189098,
           "tau": 0.15
         },
         "AmazonEC2:compute-pg": {
-          "log_beta": -4.198205,
+          "log_beta": -4.173025,
           "n": 1,
-          "se": 0.684462,
+          "se": 0.666672,
           "tau": 0.15
         },
         "AmazonEC2:compute-r": {
-          "log_beta": -3.145977,
+          "log_beta": -3.146694,
           "n": 1,
-          "se": 0.169702,
+          "se": 0.17008,
           "tau": 0.15
         },
         "AmazonEC2:compute-storage-xen": {
-          "log_beta": -3.163353,
+          "log_beta": -3.16303,
           "n": 1,
-          "se": 0.168934,
+          "se": 0.168655,
           "tau": 0.15
         },
         "AmazonEC2:ebs@Other": {
-          "log_beta": -4.475326,
+          "log_beta": -4.475446,
           "n": 1,
-          "se": 0.419316,
+          "se": 0.419299,
           "tau": 0.15
         },
         "AmazonEC2:highmem": {
-          "log_beta": -3.390081,
+          "log_beta": -3.391753,
           "n": 1,
-          "se": 0.164377,
+          "se": 0.164575,
+          "tau": 0.15
+        },
+        "AmazonEC2:other-instances": {
+          "log_beta": -3.147845,
+          "n": 1,
+          "se": 0.762262,
           "tau": 0.15
         },
         "AmazonECS": {
-          "log_beta": -2.07615,
+          "log_beta": -2.076188,
           "n": 1,
-          "se": 0.34018,
+          "se": 0.340165,
           "tau": 0.15
         },
         "AmazonEFS": {
-          "log_beta": -2.548353,
+          "log_beta": -2.548294,
           "n": 1,
-          "se": 0.424881,
+          "se": 0.424784,
           "tau": 0.15
         },
         "AmazonES": {
-          "log_beta": -2.425157,
+          "log_beta": -2.425234,
           "n": 1,
-          "se": 0.352819,
+          "se": 0.3528,
           "tau": 0.15
         },
         "AmazonElastiCache": {
-          "log_beta": -2.780171,
+          "log_beta": -2.780379,
           "n": 1,
-          "se": 0.822204,
+          "se": 0.822648,
           "tau": 0.15
         },
         "AmazonFSx": {
-          "log_beta": -3.054978,
+          "log_beta": -3.054981,
           "n": 1,
-          "se": 0.437814,
+          "se": 0.437766,
           "tau": 0.15
         },
         "AmazonQuickSight": {
-          "log_beta": -4.269084,
+          "log_beta": -4.269044,
           "n": 1,
-          "se": 0.758609,
+          "se": 0.758711,
           "tau": 0.15
         },
         "AmazonRDS": {
-          "log_beta": -3.134322,
+          "log_beta": -3.134346,
           "n": 1,
-          "se": 0.337054,
+          "se": 0.337058,
           "tau": 0.15
         },
         "AmazonRedshift": {
-          "log_beta": -1.948436,
+          "log_beta": -1.948474,
           "n": 1,
-          "se": 0.399047,
+          "se": 0.399067,
           "tau": 0.15
         },
         "AmazonRoute53": {
-          "log_beta": -2.771951,
+          "log_beta": -2.771896,
           "n": 1,
-          "se": 0.410295,
+          "se": 0.410182,
           "tau": 0.15
         },
         "AmazonS3:archive": {
-          "log_beta": -2.615931,
+          "log_beta": -2.608591,
           "n": 1,
-          "se": 1.277669,
+          "se": 1.301253,
           "tau": 0.15
         },
         "AmazonS3:infrequent": {
-          "log_beta": -2.276676,
+          "log_beta": -2.273003,
           "n": 1,
-          "se": 0.198377,
+          "se": 0.199186,
           "tau": 0.15
         },
         "AmazonS3:instant-archive": {
-          "log_beta": -1.612831,
+          "log_beta": -1.615013,
           "n": 1,
-          "se": 0.166894,
+          "se": 0.166935,
           "tau": 0.15
         },
         "AmazonS3:storage": {
-          "log_beta": -3.332891,
+          "log_beta": -3.334977,
           "n": 1,
-          "se": 0.154232,
+          "se": 0.154238,
           "tau": 0.15
         },
         "AmazonSageMaker": {
-          "log_beta": -1.969088,
+          "log_beta": -1.969052,
           "n": 1,
-          "se": 0.409414,
+          "se": 0.409301,
           "tau": 0.15
         },
         "AmazonVPC": {
-          "log_beta": -2.408708,
+          "log_beta": -2.408728,
           "n": 1,
-          "se": 0.317604,
+          "se": 0.317603,
           "tau": 0.15
         }
       }
