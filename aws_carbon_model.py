@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.19"
+SCRIPT_VERSION = "0.3.20"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -425,6 +425,15 @@ def _boto_config():
     return Config(retries={"max_attempts": 10, "mode": "adaptive"})
 
 
+DEFAULT_PRICE_CACHE = Path.home() / ".cache" / "aws-carbon-intensity-pool" / "prices.json"
+GLOBAL_API_REGION = "us-east-1"  # Cost Explorer, the Price List, AWS Sustainability and the Pricing Calculator
+
+
+def _aws_client(session, name: str):
+    """A client of one of AWS's global APIs, with adaptive retries."""
+    return session.client(name, region_name=GLOBAL_API_REGION, config=_boto_config())
+
+
 def _session(profile: str | None):
     import boto3
 
@@ -441,7 +450,7 @@ def _unit_to_kg(unit: str | None) -> float:
 
 def pull_carbon(session, start: str, end: str) -> pd.DataFrame:
     """Monthly emissions per account, Region and reported service, converted to kgCO2e."""
-    client = session.client("sustainability", region_name="us-east-1", config=_boto_config())
+    client = _aws_client(session, "sustainability")
     s, e = _month_bounds(start, end)
     last_day = e - timedelta(days=1)
     req = {
@@ -574,7 +583,7 @@ def price_list_service_codes(session, cache_path: Path | None = None) -> dict:
     if cache_path and cache_path.exists():
         return json.loads(cache_path.read_text())
     log.info("Reading the Price List's service names (once; cached for later runs)")
-    pricing = session.client("pricing", region_name="us-east-1", config=_boto_config())
+    pricing = _aws_client(session, "pricing")
     services, token = [], None
     while True:
         kw = {"FormatVersion": "aws_v1", "MaxResults": 100}
@@ -695,7 +704,7 @@ def public_prices(session, wanted: dict, candidates: dict | None = None, cache_p
             cache = {k: v for k, v in raw.items() if not k.startswith("_") and v is not None}
             log.info("Price cache from an earlier version: %d prices kept, misses looked up again", len(cache))
     cache["_version"] = PRICE_CACHE_VERSION
-    pricing = session.client("pricing", region_name="us-east-1", config=_boto_config())
+    pricing = _aws_client(session, "pricing")
     stats = {"calls": 0, "failed": 0}
 
     def save():
@@ -797,7 +806,7 @@ def reference_prices(session, cache_path: Path | None = None) -> pd.DataFrame:
     are higher, so a Region's carbon per dollar is its grid intensity divided by this index."""
     if cache_path and cache_path.exists():
         return pd.read_csv(cache_path)
-    pr = session.client("pricing", region_name="us-east-1", config=_boto_config())
+    pr = _aws_client(session, "pricing")
     rows = []
     for itype in REFERENCE_INSTANCES:
         token = None
@@ -1036,10 +1045,15 @@ def _run_all(func, items, workers: int, label: str):
         return
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(func, x) for x in items]
-        for i, f in enumerate(as_completed(futures), 1):
-            f.result()
-            if i % 10 == 0 or i == len(items):
-                log.info("%s: %d/%d done", label, i, len(items))
+        try:
+            for i, f in enumerate(as_completed(futures), 1):
+                f.result()
+                if i % 10 == 0 or i == len(items):
+                    log.info("%s: %d/%d done", label, i, len(items))
+        except BaseException:
+            for f in futures:  # what has not started yet does not start: a resumed pull picks it up
+                f.cancel()
+            raise
 
 
 # Usage valued at the Price List whatever AWS's own public cost of it, so that coefficients do not depend on a
@@ -1085,9 +1099,17 @@ def waf_request_price(usage_type) -> float:
         return WAF_PREMIUM_USD if WAF_PREMIUM_REQUEST_RE.search(u) else 0.0
     return WAF_REQUEST_USD if WAF_BASE_REQUEST_RE.search(u) else 0.0
 
+
 SPEND_COLUMNS = ["month", "account_id", "region", "service", "component", "family", "bucket", "spend_usd", "price_basis",
                  "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
 SPEND_SUMS = ["spend_usd", "billed_without_list_usd", "normalized_hours", "normalized_hours_usd"]
+
+
+def _valuation_info(**values) -> dict:
+    """value_usage's figures for the pull's log: spend at list price and in all, billed cost, how much took AWS's
+    public cost (where the Price List has no price, and instead of it), and the parts ValuationReport gathers."""
+    return {"total": 0.0, "listed": 0.0, "billed": 0.0, "unpriced_at_public": 0.0, "priced_at_public": 0.0,
+            "gaps": None, "compare": None, "coverage": None, "license_only": None, "waf": None} | values
 
 
 def _waf_on_requests(part: pd.DataFrame, prices: dict) -> tuple:
@@ -1103,9 +1125,7 @@ def _waf_on_requests(part: pd.DataFrame, prices: dict) -> tuple:
            "list_left_out": float(np.nansum(listed[~keep]))}
     kept = part[keep].reset_index(drop=True)
     if kept.empty:
-        return pd.DataFrame(columns=SPEND_COLUMNS), {
-            "total": 0.0, "listed": 0.0, "billed": 0.0, "gaps": None, "compare": None, "coverage": None,
-            "from_list": 0.0, "from_public": 0.0, "license_only": None, "waf": waf}
+        return pd.DataFrame(columns=SPEND_COLUMNS), _valuation_info(waf=waf)
     kept["usage_type"] = kept["usage_type"].cat.remove_unused_categories()
     agg, info = value_usage(kept, WAF_SERVICE, {(WAF_SERVICE, u): waf_request_price(u)
                                                 for u in kept["usage_type"].cat.categories})
@@ -1147,15 +1167,13 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None, waf_b
         codes = codes[~only]
         list_usd = None if list_usd is None else np.asarray(list_usd, float)[~only]
         if part.empty:
-            return pd.DataFrame(columns=SPEND_COLUMNS), {
-                "total": 0.0, "listed": 0.0, "billed": 0.0, "gaps": None, "compare": None, "coverage": None,
-                "from_list": 0.0, "from_public": 0.0, "license_only": license_only}
+            return pd.DataFrame(columns=SPEND_COLUMNS), _valuation_info(license_only=license_only)
     unit = np.array([np.nan if prices.get((svc, u)) is None else prices[(svc, u)] for u in uts], float)[codes]
     qty, billed = part["quantity"].to_numpy(float), part["billed_usd"].to_numpy(float)
     priced = ~np.isnan(unit) & (qty > 0)
     rx = PRICE_LIST_USAGE.get(svc)
-    licensed = (np.array([bool(rx.search(str(u))) for u in uts], bool)[codes] if rx is not None and len(uts)
-                else np.zeros(len(part), bool))
+    at_price_list = (np.array([bool(rx.search(str(u))) for u in uts], bool)[codes] if rx is not None and len(uts)
+                     else np.zeros(len(part), bool))  # whatever AWS's own cost of it (PRICE_LIST_USAGE)
     by_list = qty * np.nan_to_num(unit)
     spend = np.where(priced, by_list, billed)
     listed = priced.copy()
@@ -1163,7 +1181,7 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None, waf_b
     own_unit = {}
     if list_usd is not None:
         lst = np.asarray(list_usd, float)
-        public = (~priced & ~np.isnan(lst)) | (priced & ~licensed & ~np.isnan(lst) & (lst > 0))
+        public = (~priced & ~np.isnan(lst)) | (priced & ~at_price_list & ~np.isnan(lst) & (lst > 0))
         spend, listed = np.where(public, lst, spend), priced | public
         ok = public & (qty > 0)  # the usage type's own list price per unit, for bare-metal sizes below
         if ok.any():
@@ -1177,10 +1195,10 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None, waf_b
         hours = np.where(listed & (qty > 0) & ~np.isnan(fac), qty * np.nan_to_num(fac), 0.0)
     part["normalized_hours"] = hours
     part["normalized_hours_usd"] = np.where(hours > 0, part["spend_usd"].to_numpy(), 0.0)
-    info = {"total": float(np.clip(spend, 0, None).sum()), "listed": float(spend[listed].sum()),
-            "billed": float(np.clip(billed, 0, None).sum()), "gaps": None, "compare": None, "coverage": None,
-            "from_list": float(spend[public & ~priced].sum()), "from_public": float(spend[public & priced].sum()),
-            "license_only": license_only}
+    info = _valuation_info(total=float(np.clip(spend, 0, None).sum()), listed=float(spend[listed].sum()),
+                           billed=float(np.clip(billed, 0, None).sum()),
+                           unpriced_at_public=float(spend[public & ~priced].sum()),
+                           priced_at_public=float(spend[public & priced].sum()), license_only=license_only)
     if list_usd is not None:
         both = priced & ~np.isnan(lst) & (lst > 0)
         if both.any():
@@ -1188,7 +1206,7 @@ def value_usage(part: pd.DataFrame, svc: str, prices: dict, list_usd=None, waf_b
                 "usage_type": np.asarray(uts)[codes[both]], "price_list_usd": by_list[both], "aws_public_usd": lst[both],
                 "valued_at": np.where(public[both], "aws_public", "price_list")}).groupby(
                 ["usage_type", "valued_at"], as_index=False).sum().assign(service=svc)
-        free = priced & ~licensed & (by_list > 0)  # where AWS's cost should replace the Price List price
+        free = priced & ~at_price_list & (by_list > 0)  # where AWS's cost should replace the Price List price
         if free.any():
             info["coverage"] = pd.DataFrame({
                 "month": part["month"].astype(str).to_numpy()[free], "free_usd": by_list[free],
@@ -1239,6 +1257,96 @@ def pricing_check(parts: list, path: Path | None, reference: str) -> pd.DataFram
     return cmp
 
 
+def marketplace_rows(month, account_id, region, spend_usd) -> pd.DataFrame:
+    """Bedrock models billed through AWS Marketplace, as spend.csv rows of BedrockMarketplace at their billed price."""
+    agg = pd.DataFrame({"month": month, "account_id": account_id, "region": pd.Series(region, dtype=object).map(norm_region),
+                        "spend_usd": spend_usd})
+    agg = agg.groupby(["month", "account_id", "region"], as_index=False, observed=True)["spend_usd"].sum()
+    agg["account_id"] = agg["account_id"].astype(str).str.zfill(12)
+    agg["service"], agg["component"], agg["family"], agg["bucket"] = MARKETPLACE_FEATURE, "", "", "Other"
+    agg["price_basis"], agg["billed_without_list_usd"] = "marketplace", 0.0
+    agg["normalized_hours"], agg["normalized_hours_usd"] = 0.0, 0.0
+    return agg[SPEND_COLUMNS]
+
+
+class ValuationReport:
+    """value_usage's figures, service by service, summed for the pull's log, so that the Cost Explorer and FOCUS
+    sources report alike. `public` names the source of AWS's public cost ("Cost Explorer's public on-demand cost",
+    "FOCUS ListCost")."""
+
+    def __init__(self, public: str):
+        self.public = public
+        self.total = self.listed = self.billed = self.unpriced_at_public = 0.0
+        self.parts = {k: [] for k in ("gaps", "compare", "coverage", "license_only", "waf")}
+        self.mixes, self.hours, self.other_spend = {}, {}, {}
+
+    def add(self, info: dict, agg: pd.DataFrame | None = None) -> None:
+        for k in ("total", "listed", "billed", "unpriced_at_public"):
+            setattr(self, k, getattr(self, k) + info[k])
+        for k, found in self.parts.items():
+            if info.get(k) is not None:
+                found.append(info[k])
+        if agg is not None and len(agg):
+            self.add_spend(agg)
+
+    def add_spend(self, agg: pd.DataFrame, billed: bool = False) -> None:
+        """spend.csv rows: the component mix of EC2 and S3, EC2's hours, the Other services' spend; billed, for rows
+        valued outside value_usage (Marketplace), which count as listed and billed too."""
+        if billed:
+            usd = float(agg["spend_usd"].clip(lower=0).sum())
+            self.total, self.listed, self.billed = self.total + usd, self.listed + usd, self.billed + usd
+        for svc, g in agg.groupby("service", observed=True):
+            svc = str(svc)
+            if svc in SERVICE_COMPONENTS:
+                for c, v in g.groupby("component", observed=True)["spend_usd"].sum().items():
+                    self.mixes.setdefault(svc, {})[str(c)] = self.mixes.get(svc, {}).get(str(c), 0.0) + float(v)
+                sums = g.groupby("component", observed=True)[["normalized_hours", "normalized_hours_usd"]].sum()
+                for c, (h, v) in sums.iterrows():
+                    if h > 0:
+                        acc = self.hours.setdefault(str(c), [0.0, 0.0])
+                        acc[0], acc[1] = acc[0] + float(h), acc[1] + float(v)
+            elif bucket_of(svc) == "Other":
+                self.other_spend[svc] = self.other_spend.get(svc, 0.0) + float(g["spend_usd"].sum())
+
+    def log(self, unpriced_path: Path | None = None, check_public: bool = True) -> None:
+        share = self.listed / self.total if self.total > 0 else 0.0
+        log.info("Spend at public list price: %.1f%%", 100 * share)
+        if share < LIST_SHARE_MIN:
+            log.warning("Under %.0f%% of spend has a public price; the model will not be exportable", 100 * LIST_SHARE_MIN)
+        if self.unpriced_at_public > 0:
+            log.info("Usage the Price List cannot price, at %s instead of billed: $%s", self.public,
+                     f"{self.unpriced_at_public:,.0f}")
+        license_only_log(self.parts["license_only"])
+        waf_log(self.parts["waf"])
+        if check_public:
+            public_coverage(self.parts["coverage"], self.public)
+            pricing_check(self.parts["compare"], unpriced_path.with_name(PRICING_CHECK_FILE) if unpriced_path else None,
+                          self.public)
+        if self.parts["gaps"]:
+            gaps = pd.concat([g.astype({"usage_type": str}) for g in self.parts["gaps"]], ignore_index=True).groupby(
+                ["service", "usage_type"], as_index=False)[["billed_usd", "quantity"]].sum().sort_values(
+                "billed_usd", ascending=False)
+            top = gaps.head(10)
+            log.info("Largest usage without a public price: %s", ", ".join(
+                f"{a}/{b or '?'} ${v:,.0f}" for a, b, v in zip(top["service"], top["usage_type"], top["billed_usd"])))
+            if unpriced_path:
+                gaps["share_of_billed"] = (gaps["billed_usd"] / self.billed).round(6) if self.billed > 0 else 0.0
+                gaps.to_csv(unpriced_path, index=False)
+                log.info("All %d usage types without a public price, %s billed: %s",
+                         len(gaps), f"${gaps['billed_usd'].sum():,.0f}", unpriced_path)
+        for svc, mix in self.mixes.items():
+            t = sum(mix.values())
+            if t > 0:
+                log.info("%s by component: %s", svc, ", ".join(f"{c} {100 * v / t:.0f}%" for c, v in
+                                                              sorted(mix.items(), key=lambda kv: -kv[1])))
+        if self.hours:
+            inst = sum(v for c, v in self.mixes.get("AmazonEC2", {}).items() if is_instance_component(c))
+            log.info("EC2 instances in normalized hours: %.0f%% of their spend; list $ per normalized hour: %s",
+                     100 * sum(v for _, v in self.hours.values()) / max(inst, 1e-12),
+                     ", ".join(f"{c} {v / h:.4f}" for c, (h, v) in sorted(self.hours.items(), key=lambda kv: -kv[1][1])))
+        log.info("Largest Other services: %s", ", ".join(sorted(self.other_spend, key=lambda k: -self.other_spend[k])[:15]))
+
+
 def license_only_log(parts: list) -> None:
     if parts:
         lic = pd.concat([p.astype({"usage_type": str}) for p in parts], ignore_index=True)
@@ -1264,8 +1372,9 @@ PUBLIC_COVERAGE_DROP = 0.10  # a month this far below the median coverage is rep
 
 def public_coverage(parts: list, reference: str) -> pd.Series | None:
     """How much of the usage to value at AWS's public cost (all but PRICE_LIST_USAGE) found it, rather than keeping
-    the Price List's lowest price, by its Price List value, overall and month by month. A month or a service where AWS's cost is missing keeps the old valuation,
-    which the fit would read as a change of intensity: both are reported."""
+    the Price List's lowest price, by its Price List value, overall and month by month. A month or a service where
+    AWS's cost is missing keeps the old valuation, which the fit would read as a change of intensity: both are
+    reported."""
     if not parts:
         return None
     cov = pd.concat(parts, ignore_index=True)
@@ -1308,7 +1417,8 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
 
     ck = Checkpoint(checkpoint_dir or Path(tempfile.mkdtemp()), {"start": start, "end": end}, fresh)
     compress_checkpoint(ck.dir)
-    ce = session.client("ce", region_name="us-east-1", config=_boto_config())
+    _CE_STATE["metrics"] = list(CE_METRICS)
+    ce = _aws_client(session, "ce")
     s, e = _month_bounds(start, end)
     tp = {"Start": f"{s:%Y-%m-%d}", "End": f"{e:%Y-%m-%d}"}
 
@@ -1440,103 +1550,38 @@ def pull_spend_ce(session, start: str, end: str, cache_path: Path | None = None,
             if stale.exists():
                 stale.unlink()
         pd.DataFrame(columns=out_cols).to_csv(tmp_path, index=False, compression=gz)
-    outs, gap_parts, compare_parts, cover_parts, license_parts, waf_parts = [], [], [], [], [], []
-    mixes, other_spend, hour_mix = {}, {}, {}
-    total = listed = billed_total = from_public = 0.0
-    for name in services:
-        part = service_rows(name)
-        if part.empty:
-            continue
-        svc = code_of[name] or name
-        pub = part["public_usd"].to_numpy(float)
-        agg, info = value_usage(part, svc, prices, np.where(pub > 0, pub, np.nan), waf_basis)
-        del part
-        total, listed, billed_total = total + info["total"], listed + info["listed"], billed_total + info["billed"]
-        from_public += info["from_list"]
-        if info["gaps"] is not None:
-            gap_parts.append(info["gaps"])
-        if info["compare"] is not None:
-            compare_parts.append(info["compare"])
-        if info["coverage"] is not None:
-            cover_parts.append(info["coverage"])
-        if info["license_only"] is not None:
-            license_parts.append(info["license_only"])
-        if info.get("waf"):
-            waf_parts.append(info["waf"])
-        if agg.empty:
-            continue
-        if svc in SERVICE_COMPONENTS:
-            for c, v in agg.groupby("component", observed=True)["spend_usd"].sum().items():
-                mixes.setdefault(svc, {})[c] = mixes.get(svc, {}).get(c, 0.0) + float(v)
-            for c, (h, v) in agg.groupby("component", observed=True)[["normalized_hours", "normalized_hours_usd"]].sum().iterrows():
-                if h > 0:
-                    acc = hour_mix.setdefault(str(c), [0.0, 0.0])
-                    acc[0], acc[1] = acc[0] + float(h), acc[1] + float(v)
-        elif agg["bucket"].iat[0] == "Other":
-            key = str(agg["service"].iat[0])
-            other_spend[key] = other_spend.get(key, 0.0) + float(agg["spend_usd"].sum())
+    outs, report = [], ValuationReport("Cost Explorer's public on-demand cost")
+
+    def write(agg):
         if tmp_path:
             agg[out_cols].to_csv(tmp_path, mode="a", header=False, index=False, compression=gz)
         else:
             outs.append(agg[out_cols])
+    for name in services:
+        part = service_rows(name)
+        if part.empty:
+            continue
+        pub = part["public_usd"].to_numpy(float)
+        agg, info = value_usage(part, code_of[name] or name, prices, np.where(pub > 0, pub, np.nan), waf_basis)
+        del part
+        report.add(info, agg)
+        if len(agg):
+            write(agg)
     market_usd = 0.0
     for name in market:
         part = _read_unit(ck.dir / "marketplace" / _slug(name) / "all")
         if part.empty:
             continue
         rc = part["usage_type"].cat  # the Region, for these queries
-        agg = pd.DataFrame({"month": part["month"], "account_id": part["account_id"],
-                            "region": _take([norm_region(r) for r in rc.categories], rc.codes.to_numpy()),
-                            "spend_usd": part["billed_usd"].to_numpy(float)})
-        agg = agg.groupby(["month", "account_id", "region"], as_index=False, observed=True)["spend_usd"].sum()
-        agg["account_id"] = agg["account_id"].astype(str).str.zfill(12)
-        agg["service"], agg["component"], agg["family"], agg["bucket"] = MARKETPLACE_FEATURE, "", "", "Other"
-        agg["price_basis"], agg["billed_without_list_usd"] = "marketplace", 0.0
-        agg["normalized_hours"], agg["normalized_hours_usd"] = 0.0, 0.0
-        usd = float(agg["spend_usd"].clip(lower=0).sum())
-        market_usd, total, listed, billed_total = market_usd + usd, total + usd, listed + usd, billed_total + usd
-        other_spend[MARKETPLACE_FEATURE] = other_spend.get(MARKETPLACE_FEATURE, 0.0) + float(agg["spend_usd"].sum())
-        if tmp_path:
-            agg[out_cols].to_csv(tmp_path, mode="a", header=False, index=False, compression=gz)
-        else:
-            outs.append(agg[out_cols])
+        agg = marketplace_rows(part["month"].to_numpy(), part["account_id"].to_numpy(),
+                               _take(list(rc.categories), rc.codes.to_numpy()), part["billed_usd"].to_numpy(float))
+        market_usd += float(agg["spend_usd"].clip(lower=0).sum())
+        report.add_spend(agg, billed=True)
+        write(agg)
     if market:
         log.info("AWS Marketplace models on Bedrock: $%s at their billed per-token price, as %s",
                  f"{market_usd:,.0f}", MARKETPLACE_FEATURE)
-    share = listed / total if total > 0 else 0.0
-    log.info("Spend at public list price: %.1f%%", 100 * share)
-    if share < LIST_SHARE_MIN:
-        log.warning("Under %.0f%% of spend has a public price; the model will not be exportable", 100 * LIST_SHARE_MIN)
-    if from_public > 0:
-        log.info("Usage the Price List cannot price, at Cost Explorer's public on-demand cost instead of billed: $%s",
-                 f"{from_public:,.0f}")
-    license_only_log(license_parts)
-    waf_log(waf_parts)
-    public_coverage(cover_parts, "Cost Explorer's public on-demand cost")
-    pricing_check(compare_parts, unpriced_path.with_name(PRICING_CHECK_FILE) if unpriced_path else None,
-                  "Cost Explorer's public on-demand cost")
-    if gap_parts:
-        gaps = pd.concat([g.astype({"usage_type": str}) for g in gap_parts], ignore_index=True).groupby(
-            ["service", "usage_type"], as_index=False)[["billed_usd", "quantity"]].sum().sort_values("billed_usd", ascending=False)
-        top = gaps.head(10)
-        log.info("Largest usage without a public price: %s",
-                 ", ".join(f"{a}/{b} ${v:,.0f}" for a, b, v in zip(top["service"], top["usage_type"], top["billed_usd"])))
-        if unpriced_path:
-            gaps["share_of_billed"] = (gaps["billed_usd"] / billed_total).round(6) if billed_total > 0 else 0.0
-            gaps.to_csv(unpriced_path, index=False)
-            log.info("All %d usage types without a public price, %s billed: %s",
-                     len(gaps), f"${gaps['billed_usd'].sum():,.0f}", unpriced_path)
-    for svc, mix in mixes.items():
-        t = sum(mix.values())
-        if t > 0:
-            log.info("%s by component: %s", svc, ", ".join(f"{c} {100 * v / t:.0f}%" for c, v in
-                                                          sorted(mix.items(), key=lambda kv: -kv[1])))
-    if hour_mix:
-        inst = sum(v for c, v in mixes.get("AmazonEC2", {}).items() if is_instance_component(c))
-        log.info("EC2 instances in normalized hours: %.0f%% of their spend; list $ per normalized hour: %s",
-                 100 * sum(v for _, v in hour_mix.values()) / max(inst, 1e-12),
-                 ", ".join(f"{c} {v / h:.4f}" for c, (h, v) in sorted(hour_mix.items(), key=lambda kv: -kv[1][1])))
-    log.info("Largest Other services: %s", ", ".join(sorted(other_spend, key=lambda k: -other_spend[k])[:15]))
+    report.log(unpriced_path)
     if tmp_path:
         tmp_path.replace(spend_path)  # only a complete file replaces the previous one
         return None
@@ -1599,7 +1644,7 @@ def check_pull(session, data_dir: Path, accounts=(), service_codes_cache: Path |
     everything they are billed for."""
     ck_dir = data_dir / "checkpoint"
     focus = not (ck_dir / "state.json").exists() and (data_dir / FOCUS_TOTALS_FILE).exists()
-    ce = session.client("ce", region_name="us-east-1", config=_boto_config())
+    ce = _aws_client(session, "ce")
     lines = []
     say = lines.append
     k = lambda v: f"${v:,.0f}"
@@ -1915,7 +1960,7 @@ def focus_spend(df: pd.DataFrame, prices_for=None, waf_basis: str = "list") -> t
         log.info("AWS Marketplace products left out: %s", ", ".join(f"{n} ${v:,.0f}" for n, v in dropped.items()))
     aws = df[~mkt & ~nocarbon]
     prices = prices_for({svc: set(g["usage_type"]) - {""} for svc, g in aws.groupby("service")}) if prices_for else {}
-    outs, gaps, compare, cover, licenses, wafs, total, listed = [], [], [], [], [], [], 0.0, 0.0
+    outs, report = [], ValuationReport("FOCUS ListCost")
     for svc, g in aws.groupby("service", sort=True):
         part = pd.DataFrame({"month": g["month"].to_numpy(), "account_id": g["account_id"].to_numpy(),
                              "region": pd.Categorical(g["region"].to_numpy()),
@@ -1923,47 +1968,19 @@ def focus_spend(df: pd.DataFrame, prices_for=None, waf_basis: str = "list") -> t
                              "quantity": g["quantity"].to_numpy(float), "billed_usd": g["billed_usd"].to_numpy(float)})
         lst = np.where(g["has_list"].to_numpy() > 0, g["list_usd"].to_numpy(float), np.nan)
         agg, info = value_usage(part, svc, prices, lst, waf_basis)
-        if info.get("waf"):
-            wafs.append(info["waf"])
+        report.add(info, agg)
         if len(agg):
             outs.append(agg)
-        if info["license_only"] is not None:
-            licenses.append(info["license_only"])
-        total, listed = total + info["total"], listed + info["listed"]
-        if info["gaps"] is not None:
-            gaps.append(info["gaps"])
-        if info["compare"] is not None:
-            compare.append(info["compare"])
-        if info["coverage"] is not None:
-            cover.append(info["coverage"])
-    license_only_log(licenses)
-    waf_log(wafs)
-    if prices:
-        public_coverage(cover, "FOCUS ListCost")
-        pricing_check(compare, None, "FOCUS ListCost")
     mp = df[bedrock & ~nocarbon]
     if len(mp):
-        agg = mp.groupby(["month", "account_id", "region"], as_index=False)["billed_usd"].sum().rename(
-            columns={"billed_usd": "spend_usd"})
-        agg["region"] = agg["region"].map(norm_region)
-        agg["service"], agg["component"], agg["family"], agg["bucket"] = MARKETPLACE_FEATURE, "", "", "Other"
-        agg["price_basis"], agg["billed_without_list_usd"] = "marketplace", 0.0
-        agg["normalized_hours"], agg["normalized_hours_usd"] = 0.0, 0.0
-        outs.append(agg[SPEND_COLUMNS])
-        usd = float(agg["spend_usd"].clip(lower=0).sum())
-        total, listed = total + usd, listed + usd
-        log.info("AWS Marketplace models on Bedrock: $%s at their billed price, as %s", f"{usd:,.0f}", MARKETPLACE_FEATURE)
+        agg = marketplace_rows(mp["month"].to_numpy(), mp["account_id"].to_numpy(), mp["region"].to_numpy(),
+                               mp["billed_usd"].to_numpy(float))
+        outs.append(agg)
+        report.add_spend(agg, billed=True)
+        log.info("AWS Marketplace models on Bedrock: $%s at their billed price, as %s",
+                 f"{float(agg['spend_usd'].clip(lower=0).sum()):,.0f}", MARKETPLACE_FEATURE)
     out = pd.concat(outs, ignore_index=True) if outs else pd.DataFrame(columns=SPEND_COLUMNS)
-    share = listed / total if total > 0 else 0.0
-    log.info("Spend at public list price: %.1f%%", 100 * share)
-    if share < LIST_SHARE_MIN:
-        log.warning("Under %.0f%% of spend has a public price; the model will not be exportable", 100 * LIST_SHARE_MIN)
-    if gaps:
-        top = pd.concat(gaps, ignore_index=True).sort_values("billed_usd", ascending=False).head(10)
-        log.info("Largest usage without a public price: %s",
-                 ", ".join(f"{a}/{b or '?'} ${v:,.0f}" for a, b, v in zip(top["service"], top["usage_type"], top["billed_usd"])))
-    other = out[out["bucket"] == "Other"].groupby("service")["spend_usd"].sum().nlargest(15)
-    log.info("Largest Other services: %s", ", ".join(other.index))
+    report.log(check_public=bool(prices))
     return out[SPEND_COLUMNS], totals
 
 
@@ -3447,7 +3464,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=None
     for r in sr.sum(axis=1).sort_values(ascending=False).index[:14]:
         ratio = lambda b: (cr.loc[r, b] / sr.loc[r, b]) if r in cr.index and b in cr and b in sr and sr.loc[r, b] > 0 \
             and np.isfinite(cr.loc[r, b]) else float("nan")
-        say(f"   {'':17}{str(r):<16}{sr.loc[r].sum() / 1000:9.0f}" + "".join(f"{ratio(b):8.3f}" for b in ("EC2", "S3", "Other"))
+        say(f"   {'':17}{r!s:<16}{sr.loc[r].sum() / 1000:9.0f}" + "".join(f"{ratio(b):8.3f}" for b in ("EC2", "S3", "Other"))
             + f"{bed.get(r, 0.0) / 1000:12.1f}{(cr.loc[r, 'Other'] if r in cr.index and 'Other' in cr else 0) / 1000:9.0f}")
     for svc in SERVICE_COMPONENTS:
         if "component" in sm:
@@ -3592,7 +3609,7 @@ def diagnose(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=None
         say(f"   {'component':<{wc}}{'feature':<{wf}}{'share':>7}{'accts':>7}{'$/hour':>9}{'scope2':>9}{'s1+3':>9}"
             f"{'total':>9}{'g/hour':>9}")
         group_share = {}
-        for f, r in v["rows"]:
+        for _, r in v["rows"]:
             group_share[r["group"]] = group_share.get(r["group"], 0.0) + r["share"]
         for f, r in sorted(v["rows"], key=lambda kv: (-group_share[kv[1]["group"]], kv[1]["group"], -kv[1]["share"])):
             per_h = f"{r['usd_per_hour']:9.4f}" if r["usd_per_hour"] else f"{'':9}"
@@ -3677,7 +3694,7 @@ def region_check(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=
     real = [n for n in ds.regions if not _is_global(n) and not n.endswith(OTHER_REGION_SUFFIX)]
     real = [n for n in real if ds.region_accounts.get(n, 0) >= cfg.min_accounts]
     real.sort(key=lambda n: -rs[ds.regions.index(n)])
-    say(f"\n2. Each Region held out: the model refitted without it, its carbon predicted as a Region you never used")
+    say("\n2. Each Region held out: the model refitted without it, its carbon predicted as a Region you never used")
     say(f"   {'Region':<20}{'actual t':>10}{'grid':>8}{'flat':>8}{'accounts, grid':>16}{'flat':>7}")
     errs = {"grid": [], "flat": [], "weight": []}
     for name in real[:top]:
@@ -3686,7 +3703,7 @@ def region_check(carbon: pd.DataFrame, spend: pd.DataFrame, cfg: Settings, grid=
         mult = (~rows).astype(float)
         actual = sum(y[rows] for y in ds.targets.values())
         pred = {"grid": np.zeros(rows.sum()), "flat": np.zeros(rows.sum())}
-        for g, y in ds.targets.items():
+        for y in ds.targets.values():
             a, b, res = fit_group(ds, y, w, mult, cfg)
             c = res.get("region_prior") or {}
             for kind in pred:
@@ -4033,7 +4050,6 @@ def calculator_project(path: Path, model: dict) -> pd.DataFrame:
 # Pricing Calculator workload estimates, by API (AWS Billing and Cost Management Pricing Calculator)
 # ---------------------------------------------------------------------------
 
-PRICING_CALCULATOR_REGION = "us-east-1"
 # Usage-type Region prefixes, for a usage line whose location is not a Region code or name (no prefix: us-east-1)
 USAGE_TYPE_REGIONS = {
     "USE1": "us-east-1", "USE2": "us-east-2", "USW1": "us-west-1", "USW2": "us-west-2", "CAN1": "ca-central-1",
@@ -4062,7 +4078,7 @@ def _estimate_region(service: str, location: str, usage_type: str, names: dict) 
 
 
 def list_workload_estimates(session) -> pd.DataFrame:
-    pc = session.client("bcm-pricing-calculator", region_name=PRICING_CALCULATOR_REGION, config=_boto_config())
+    pc = _aws_client(session, "bcm-pricing-calculator")
     rows = [it for page in pc.get_paginator("list_workload_estimates").paginate() for it in page.get("items", [])]
     cols = ["id", "name", "status", "rateType", "totalCost", "createdAt", "expiresAt"]
     return pd.DataFrame([{c: it.get(c) for c in cols} for it in rows], columns=cols)
@@ -4079,7 +4095,7 @@ def estimate_project(session, estimate_id: str, model: dict, cache_path: Path | 
       licenses billed on their own left out, Shield-protected WAF at its standard price, WAF on the model's basis;
     - lines are summed by estimate group, Region and the model's feature (component for EC2 and S3).
     lines_out, when given, receives one row per usage line as read, with its Region and Price List value."""
-    pc = session.client("bcm-pricing-calculator", region_name=PRICING_CALCULATOR_REGION, config=_boto_config())
+    pc = _aws_client(session, "bcm-pricing-calculator")
     head = pc.get_workload_estimate(identifier=estimate_id)
     rate = head.get("rateType", "")
     if head.get("status") != "VALID":
@@ -4192,8 +4208,8 @@ def test_workload_estimate(session, model: dict, cache_path: Path | None = None,
                            wait_s: int = 300) -> pd.DataFrame:
     """Create a workload estimate of known usage, read it back as predict --estimate does, report what came back
     (Region, quantities, the estimate's cost against the Price List), and delete it unless kept."""
-    pc = session.client("bcm-pricing-calculator", region_name=PRICING_CALCULATOR_REGION, config=_boto_config())
-    account = session.client("sts", config=_boto_config()).get_caller_identity()["Account"]
+    pc = _aws_client(session, "bcm-pricing-calculator")
+    account = _aws_client(session, "sts").get_caller_identity()["Account"]
     eid = pc.create_workload_estimate(name=TEST_ESTIMATE_NAME, rateType="BEFORE_DISCOUNTS")["id"]
     log.info("Created workload estimate %s (%s), before-discount rates", TEST_ESTIMATE_NAME, eid)
     try:
@@ -4827,7 +4843,7 @@ def combine_contributions(docs: list[dict], exclude=()) -> dict:
 def _intensity_table(prior):
     """Per service: kgCO2e per $1,000 of list-price spend in an average Region, summed over scope groups."""
     rows = {}
-    for g, grp in prior["scope_groups"].items():
+    for grp in prior["scope_groups"].values():
         for s, e in grp["services"].items():
             r = rows.setdefault(s, {"kg": 0.0, "n": 0, "tau": 0.0})
             r["kg"] += 1000 * math.exp(e["log_beta"])
@@ -5003,7 +5019,7 @@ def main(argv=None):
     pp.add_argument("--source", choices=["ce", "focus"], default="ce",
                     help="ce: Cost Explorer usage priced with the public Price List (default); focus: a FOCUS table "
                          "in Databricks or Athena, EXPERIMENTAL: never run on a real export, check it before fitting")
-    pp.add_argument("--price-cache", type=Path, default=Path.home() / ".cache" / "aws-carbon-intensity-pool" / "prices.json",
+    pp.add_argument("--price-cache", type=Path, default=DEFAULT_PRICE_CACHE,
                     help="where public prices are cached between runs")
     pp.add_argument("--workers", type=int, default=4, help="Cost Explorer services queried in parallel")
     pp.add_argument("--fresh", action="store_true", help="discard the saved progress of an earlier pull and start over")
@@ -5113,7 +5129,7 @@ def main(argv=None):
     pk.add_argument("--profile", help="AWS profile of the management (payer) account")
     pk.add_argument("--offline", action="store_true",
                     help="skip the Cost Explorer comparisons: only the chosen accounts' EC2 usage, from the saved pull")
-    pk.add_argument("--price-cache", type=Path, default=Path.home() / ".cache" / "aws-carbon-intensity-pool" / "prices.json",
+    pk.add_argument("--price-cache", type=Path, default=DEFAULT_PRICE_CACHE,
                     help="where the pull cached public prices (its service codes map Cost Explorer names, for a FOCUS pull)")
 
     pr = sub.add_parser("predict", help="estimate a project's monthly emissions")
@@ -5128,7 +5144,7 @@ def main(argv=None):
     pr.add_argument("--keep-test-estimate", action="store_true", help="with --test-estimate: do not delete it")
     pr.add_argument("--estimate-lines", type=Path, help="with --estimate: write its usage lines, as read, to this CSV")
     pr.add_argument("--profile", help="AWS profile of the account holding the workload estimate")
-    pr.add_argument("--price-cache", type=Path, default=Path.home() / ".cache" / "aws-carbon-intensity-pool" / "prices.json",
+    pr.add_argument("--price-cache", type=Path, default=DEFAULT_PRICE_CACHE,
                     help="Price List cache shared with pull")
     pr.add_argument("--out", type=Path, help="write the estimate to this CSV")
     pr.add_argument("--year", type=int, help="year the project runs, for a model fitted by family age (default: this year)")

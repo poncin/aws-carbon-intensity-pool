@@ -74,7 +74,7 @@ def stub_service_codes(pr, names):
     """DescribeServices, then GetAttributeValues(servicename) for each code, in order."""
     pr.add_response("describe_services", {"FormatVersion": "aws_v1", "Services": [
         {"ServiceCode": code, "AttributeNames": ["servicename", "usagetype"]} for code in names]})
-    for code, name in names.items():
+    for name in names.values():
         pr.add_response("get_attribute_values", {"AttributeValues": [{"Value": name}]})
 
 

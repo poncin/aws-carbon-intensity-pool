@@ -28,7 +28,7 @@ def test_license_free_usage_takes_aws_public_cost_and_licensed_usage_the_price_l
     public = np.array([1000 * 0.0252, np.nan, 0.0])  # Application Load Balancer hours at AWS's cost; none; free
     rows, info = m.value_usage(elb, "AWSELB", prices, public)
     assert rows["spend_usd"].sum() == pytest.approx(25.2 + 500 * 0.008 + 10 * 0.1)
-    assert info["from_public"] == pytest.approx(25.2) and set(rows["price_basis"]) == {"list"}
+    assert info["priced_at_public"] == pytest.approx(25.2) and set(rows["price_basis"]) == {"list"}
     cmp = info["compare"].set_index("usage_type")
     assert cmp.loc["EU-LoadBalancerUsage", "valued_at"] == "aws_public"
     assert cmp.loc["EU-LoadBalancerUsage", "price_list_usd"] == pytest.approx(13.5)

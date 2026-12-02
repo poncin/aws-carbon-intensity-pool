@@ -24,7 +24,7 @@ This protocol keeps contributions comparable and keeps spend private. Pull reque
    - At least 95% of spend should be at list price; see the largest usage without a public price.
    - License-free usage should be valued at Cost Explorer's public on-demand cost in every month, with no warning naming a month or a service where it is missing.
    - No AWS Marketplace product should appear among the largest "Other" services.
-2. **Fit** with default settings, keeping at least 50 bootstrap draws:
+2. **Fit** with default settings, including its 50 bootstrap draws (`export` refuses fewer than 30):
    `python aws_carbon_model.py fit --data data --out model`
    - **Read the acceptance checks.** An EC2 or S3 calibration far above its 10% target (25% or more) usually means the spend data has a problem, so fix it before contributing. A few points above it is the model's known limit (EC2 15% and S3 11% in-sample on the reference estate, 19% and 14% on held-out accounts): say so in your pull request.
    - **Keep the default options**, so the pooled coefficients mean the same thing in every file: EC2 and S3 split by component (feature names such as `AmazonEC2:compute` and `AmazonEC2:ebs@Other`), previous-generation families apart and dated by their move to Nitro hardware with `--moved` at its default, Region multipliers from EC2 and S3 and the Other bucket's own, nonfunctional Regions such as Bahrain left out, and the grid prior on the Region multipliers, under which Regions with fewer than 10 accounts are not exported.

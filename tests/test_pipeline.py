@@ -118,7 +118,7 @@ def test_pool_improves_a_new_project_for_the_smallest_company(pool):
         lines = est.iloc[:-1]["total_kg"].to_numpy()
         return abs(lines.sum() / line_true.sum() - 1), float(np.mean(np.abs(lines / line_true - 1)))
 
-    (own_total, own_line), (pooled_total, pooled_line) = errors(pool / "own" / small), errors(pool / "pooled" / small)
+    (_, own_line), (pooled_total, pooled_line) = errors(pool / "own" / small), errors(pool / "pooled" / small)
     assert pooled_line < own_line  # the pool fixes the services this company rarely uses
     assert pooled_total < 0.20  # a pool of three other companies; ten bring it to about 1% in the README test
 
