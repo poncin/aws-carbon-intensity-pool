@@ -182,7 +182,7 @@ def test_usage_type_in_several_regions_is_split_by_region(tmp_path):
     assert by["us-east-1"] == pytest.approx(200 * 0.01 + 10 * 0.08)
 
 
-def test_carbon_pull_reads_the_api_response_shape():
+def test_carbon_pull_reads_the_api_response_shape(caplog):
     from datetime import datetime, timezone
 
     kw = dict(region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="y")
@@ -200,11 +200,13 @@ def test_carbon_pull_reads_the_api_response_shape():
     stub.add_response("get_estimated_carbon_emissions", {"Results": [result("AmazonRDS", 0.001), result("Other", 0.001)]})
     stub.activate()
     session = type("S", (), {"client": lambda self, name, **_: client})()
-    out = m.pull_carbon(session, "2026-09", "2026-09")
+    with caplog.at_level("WARNING"):
+        out = m.pull_carbon(session, "2026-09", "2026-09")
     stub.assert_no_pending_responses()
     assert set(out["month"]) == {"2026-09"}
     by = out.set_index("bucket")["total_lbm_kg"]
     assert by["EC2"] == pytest.approx(2.0) and by["Other"] == pytest.approx(2.0)  # MTCO2e -> kg, RDS in Other
+    assert "reports AmazonRDS on their own" in caplog.text  # a service carbon model 4.0 breaks out is not lost silently
 
 
 def test_list_share_decides_exportability(tmp_path):

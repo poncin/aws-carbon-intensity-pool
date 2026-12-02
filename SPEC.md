@@ -1,6 +1,6 @@
 # AWS carbon estimation model: specification
 
-Updated 2026-12-01 (script 0.3.20): usage valued at Cost Explorer's public on-demand cost where the lowest Price List price would undervalue it, licenses and engine premiums priced out, Shield-protected AWS WAF at its standard price, WAF valued on its requests tested and kept as an option, HPC instances fitted apart, weight power 0.5 by default, and Pricing Calculator workload estimates read by API and checked on a real account; since 0.3.6, previous-generation EC2 families fitted apart and dated by their move to Nitro hardware, a grid prior for the Region multipliers, and the 36-month findings. The [README](README.md) says how to use the tool, [FINDINGS.md](FINDINGS.md) has the full results and coefficient tables, and [PROTOCOL.md](PROTOCOL.md) the contribution rules.
+Updated 2026-12-01 (script 0.3.21): AWS carbon model 4.0 published and planned, with `pull` warning about the services it reports on their own; usage valued at Cost Explorer's public on-demand cost where the lowest Price List price would undervalue it, licenses and engine premiums priced out, Shield-protected AWS WAF at its standard price, WAF valued on its requests tested and kept as an option, HPC instances fitted apart, weight power 0.5 by default, and Pricing Calculator workload estimates read by API and checked on a real account; since 0.3.6, previous-generation EC2 families fitted apart and dated by their move to Nitro hardware, a grid prior for the Region multipliers, and the 36-month findings. The [README](README.md) says how to use the tool, [FINDINGS.md](FINDINGS.md) has the full results and coefficient tables, and [PROTOCOL.md](PROTOCOL.md) the contribution rules.
 
 ## Purpose
 
@@ -56,6 +56,8 @@ Consequences for the model:
 | S3 allocated by GB stored | S3 split by storage class; requests and transfer separate |
 | Other services allocated by equivalent revenue | One coefficient per service: carbon proportional to list-price spend |
 | A shared fleet's emissions spread over a small revenue | Coefficients far beyond physics; Bedrock gets one per Region |
+
+This is model 3.0, under which every coefficient here is fitted. [Model 4.0](https://sustainability.aboutamazon.com/aws-customer-carbon-footprint-methodology-2026.pdf) (November 2026), live in the API by early 2027 with history recalculated back to January 2022, changes most of these mechanisms: rack carbon by metered power draw, hour by hour; services built on others by the platform resources they consume, prices only splitting a service's carbon across its own usage types; EC2 per instance family, by vCPU- and GPU-hours, the share of the server each instance reserves and the account's CPU utilization; S3 per hardware group by price-weighted usage; and RDS, SageMaker and Bedrock reported on their own. The buckets and the readings in FINDINGS.md will follow it (see Roadmap).
 
 ## Model formulation
 
@@ -263,9 +265,9 @@ On a simulated estate where EC2 carbon follows normalized hours and two families
 
 ## Roadmap
 
-1. **EC2 below 10%.** Tried: normalized hours (no gain), a coefficient per instance family (in-sample gain, little held out), multipliers from EC2 and S3 alone (22% held out), Xen-era families apart (17–21% held out, the default now, unchanged with moved families dated apart), launch period and family age (18–22% held out each). The remaining misses are high-memory and memory-optimized accounts. A 6-month window does no better than 12. Next: the high-memory accounts.
-2. **Bedrock with AWS.** Ask AWS to confirm how Bedrock emissions are allocated between Regions and between AWS- and Marketplace-billed usage.
-3. **First contribution.** The first company's fit (script 0.3.19) is ready; it is exported once publication is approved.
+1. **AWS carbon model 4.0.** Live in the API by early 2027, with history recalculated back to January 2022, after which the v3.0.1 figures are no longer served. Before then, keep the v3.0.1 pulls (`carbon.csv`). At launch, pull into a new folder (`pull --start 2025-11 --end 2026-10 --out data_v4 --checkpoint data/checkpoint`), make the carbon buckets follow the services v4 reports (EC2 with EBS, S3, RDS, SageMaker, Bedrock; CloudFront is not listed among them; `pull` warns until then), refit, and compare with v3.0.1 on the same months. Coefficients pool per version, so contributions start again under v4.
+2. **EC2 below 10%.** Tried: normalized hours (no gain), a coefficient per instance family (in-sample gain, little held out), multipliers from EC2 and S3 alone (22% held out), Xen-era families apart (17–21% held out, the default now, unchanged with moved families dated apart), launch period and family age (18–22% held out each). The remaining misses are high-memory and memory-optimized accounts. A 6-month window does no better than 12. Next: refit under model 4.0, which allocates EC2 per instance family and by CPU utilization.
+3. **Bedrock with AWS.** Obtain explanations of how Bedrock emissions are allocated between Regions and between AWS- and Marketplace-billed usage. Model 4.0 takes Bedrock's carbon from the EC2 capacity it uses and splits it across models by price (section 4.2.4); whether Marketplace-billed models share in it is to be confirmed.
 4. **Recruit contributors.** Invite companies with large AWS estates to fit on their own data and open pull requests; around ten makes the pool pay off on rare services.
 5. **Operate.** Refit monthly after each carbon refresh, start a new folder when AWS publishes a new carbon model version, and add the estimate to the project intake template.
 
@@ -273,6 +275,7 @@ On a simulated estate where EC2 carbon follows normalized hours and two families
 
 - [GetEstimatedCarbonEmissions, AWS Sustainability API reference](https://docs.aws.amazon.com/sustainability/latest/APIReference/API_GetEstimatedCarbonEmissions.html)
 - [AWS Sustainability key concepts](https://docs.aws.amazon.com/sustainability/latest/userguide/key-concepts.html)
+- [AWS customer carbon footprint methodology, Model 4.0 (November 2026)](https://sustainability.aboutamazon.com/aws-customer-carbon-footprint-methodology-2026.pdf): live by early 2027, history recalculated back to January 2022
 - [AWS customer carbon footprint methodology, Model 3.0 (October 2025)](https://sustainability.aboutamazon.com/aws-customer-carbon-footprint-methodology.pdf) and [how AWS estimates the embodied emissions of IT hardware](https://aws.amazon.com/blogs/infrastructure-sustainability/how-aws-estimates-embodied-emissions-of-it-hardware-the-science-and-technology-behind-the-latest-customer-carbon-footprint-methodology)
 - [Updated carbon methodology for the Customer Carbon Footprint Tool](https://aws.amazon.com/blogs/aws-cloud-financial-management/updated-carbon-methodology-for-the-aws-customer-carbon-footprint-tool)
 - [AWS Data Exports carbon emissions table](https://docs.aws.amazon.com/cur/latest/userguide/table-dictionary-carbon-emissions.html)

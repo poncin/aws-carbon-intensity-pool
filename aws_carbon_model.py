@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.20"
+SCRIPT_VERSION = "0.3.21"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
 
@@ -486,6 +486,10 @@ def pull_carbon(session, start: str, end: str) -> pd.DataFrame:
     df = pd.DataFrame(rows, columns=["month", "account_id", "region", "service_reported", "model_version"] + CARBON_COLS)
     df["bucket"] = df["service_reported"].map(bucket_of)
     log.info("Services reported by AWS Sustainability: %s", ", ".join(map(str, sorted(df["service_reported"].unique()))))
+    extra = sorted(set(df["service_reported"].astype(str)) - set(CARBON_BUCKET_BY_SERVICE) - {"Other", ""})
+    if extra:  # carbon model 4.0 reports RDS, SageMaker and Bedrock on their own
+        log.warning("AWS Sustainability reports %s on their own: this script counts them in the Other bucket "
+                    "until its buckets follow them (see SPEC.md, Roadmap)", ", ".join(extra))
     return df.groupby(["month", "account_id", "region", "bucket", "model_version"], as_index=False)[CARBON_COLS].sum()
 
 

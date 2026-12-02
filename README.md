@@ -12,7 +12,7 @@ AWS Sustainability reports emissions per account, Region and month, but breaks o
 
 ## How it works
 
-AWS gives location-based emissions in Scope 1 (fuel and refrigerants on site), Scope 2 (electricity drawn, at the local grid's average intensity) and Scope 3 (embodied emissions of hardware and buildings, and upstream energy). It allocates each cluster's emissions to racks by planned power draw, racks to services by their usage unit (normalized instance-hours for EC2, gigabytes stored for S3), and services to accounts by usage, or by undiscounted revenue for services built on others such as RDS or Bedrock ([methodology](https://sustainability.aboutamazon.com/aws-customer-carbon-footprint-methodology.pdf), section 4; summarized in [SPEC.md](SPEC.md#how-aws-allocates-carbon)). So, for each account, Region, month and carbon bucket (EC2, S3, CloudFront, Other):
+AWS gives location-based emissions in Scope 1 (fuel and refrigerants on site), Scope 2 (electricity drawn, at the local grid's average intensity) and Scope 3 (embodied emissions of hardware and buildings, and upstream energy). It allocates each cluster's emissions to racks by planned power draw, racks to services by their usage unit (normalized instance-hours for EC2, gigabytes stored for S3), and services to accounts by usage, or by undiscounted revenue for services built on others such as RDS or Bedrock ([methodology](https://sustainability.aboutamazon.com/aws-customer-carbon-footprint-methodology.pdf), section 4; summarized in [SPEC.md](SPEC.md#how-aws-allocates-carbon)). That is AWS's model 3.0; [model 4.0](https://sustainability.aboutamazon.com/aws-customer-carbon-footprint-methodology-2026.pdf), live by early 2027, allocates more finely (see [When AWS changes its carbon model](#when-aws-changes-its-carbon-model)). So, for each account, Region, month and carbon bucket (EC2, S3, CloudFront, Other):
 
 ```
 emissions = alpha[Region] × Σ beta[service] × list-price spend[service]
@@ -94,6 +94,15 @@ Every Cost Explorer request is saved, compressed, in `data/checkpoint/`. If the 
 `python aws_carbon_model.py check --data data` compares the saved pull with Cost Explorer's own monthly totals and lists usage billed by other entities such as AWS Marketplace. With `--accounts 1234 5678` (ids or their last digits) it shows those accounts' carbon by bucket next to everything they are billed for, then their EC2 carbon by Region and month next to the instance usage types they ran, with hours, normalized hours and dedicated hosts; `--offline` skips the Cost Explorer requests and shows only the latter.
 
 **FOCUS instead of Cost Explorer (experimental).** `pull --source focus --focus-table <table>` with `--engine athena` (`--athena-database`, `--athena-workgroup`, `--athena-output`) or `databricks` reads usage from an AWS Data Exports FOCUS table instead; `--focus-where` adds a SQL condition. It values usage through the same code as the Cost Explorer source, with `ListCost` in the role of the public on-demand cost, and logs the same figures. It has been tested on synthetic tables only. It needs AWS's usage types: FOCUS 1.0 with AWS columns has `x_UsageType`, AWS documents no such column in its FOCUS 1.2 export, and without one EC2 and S3 cannot be split by component, so such a pull fits whole services only and does not pool (`--focus-usage-type` names another column). Check `FOCUS_COLUMNS` at the top of the script against your table, then run `check --data data`, which compares a FOCUS pull's billed cost with Cost Explorer's by month and service. Say in a contribution's pull request that it came from FOCUS.
+
+### When AWS changes its carbon model
+
+AWS recalculates the whole history under each new version of its methodology and stops serving the old one.
+
+- **Keep the old figures.** The tool reads only the API, so your saved `carbon.csv` is the only copy of the old version: keep it, and download a copy out of CloudShell, which deletes a home folder left unused for 120 days. AWS's own route to keep every version is a carbon emissions export to S3 (Data Exports), created before the new version is released.
+- **Pull the new version into a new folder**, reusing the saved spend pages: `pull --start 2025-11 --end 2026-10 --out data_v4 --checkpoint data/checkpoint`.
+- **Versions never mix.** `fit` uses the newest version in `carbon.csv` and warns if it holds several (`--model-version` picks one); models, contributions and the pool are kept apart by version.
+- **Model 4.0**, live by early 2027 with history recalculated back to January 2022, reports RDS, SageMaker and Bedrock on their own and changes how EC2, S3 and services built on others are allocated ([methodology](https://sustainability.aboutamazon.com/aws-customer-carbon-footprint-methodology-2026.pdf), section 4). Until the script's buckets follow it, `pull` warns and counts those services in Other.
 
 ### Fit
 
