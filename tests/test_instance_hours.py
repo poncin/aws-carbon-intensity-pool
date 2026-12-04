@@ -131,7 +131,7 @@ def test_predict_takes_instance_types_and_hours(data, tmp_path):
     truth = [730 * 8 * KG_PER_HOUR * 1.3, 730 * 8 * KG_PER_HOUR * 1.3, 730 * 16 * KG_PER_HOUR * 0.2]
     np.testing.assert_allclose(est["total_kg"].iloc[:3], truth, rtol=0.1)  # the family's price does not matter
     assert list(est["service"].iloc[:3]) == ["AmazonEC2:compute"] * 3
-    with pytest.raises(SystemExit, match="numbered size"):
+    with pytest.raises(m.EstimateError, match="numbered size"):
         m.predict_project(model, project.assign(instance=["m5.metal"] * 3))
 
 
@@ -320,7 +320,7 @@ def test_launch_periods_split_components_and_bahrain_is_left_out(tmp_path):
     est = m.predict_project(model, pd.DataFrame({"region": ["eu-west-1"], "instance": ["m7a.xlarge"], "monthly_hours": [730.0]}))
     assert est["service"].iloc[0] == "AmazonEC2:compute-from2023"
     assert est["total_kg"].iloc[0] == pytest.approx(730 * 8 * 0.0010 * 1.3, rel=0.05)
-    with pytest.raises(SystemExit, match="nonfunctional"):
+    with pytest.raises(m.EstimateError, match="nonfunctional"):
         m.predict_project(model, pd.DataFrame({"region": ["me-south-1"], "service": ["AmazonRDS"], "monthly_spend_usd": [1.0]}))
 
 

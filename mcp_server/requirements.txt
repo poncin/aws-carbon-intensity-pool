@@ -1,0 +1,4 @@
+# The MCP server on AgentCore Runtime: no SciPy (only the fit needs it) and no boto3 (the server makes no AWS call)
+mcp>=2.3,<3
+numpy>=1.24
+pandas>=2.0

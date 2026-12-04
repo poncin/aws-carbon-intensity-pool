@@ -149,8 +149,8 @@ def test_waf_on_requests_counts_each_request_once_and_leaves_configuration_out()
 
 def test_a_model_on_waf_requests_refuses_a_list_price_waf_line():
     model = {"waf_basis": "requests", "features": [], "regions": [], "groups": {}, "settings": {}}
-    with pytest.raises(SystemExit, match="awswaf:requests"):
+    with pytest.raises(m.EstimateError, match="awswaf:requests"):
         m.predict_project(model, pd.DataFrame({"region": ["eu-west-1"], "service": ["awswaf"], "monthly_spend_usd": [100.0]}))
-    with pytest.raises(SystemExit, match="list price"):
+    with pytest.raises(m.EstimateError, match="list price"):
         m.predict_project({**model, "waf_basis": "list"},
                           pd.DataFrame({"region": ["eu-west-1"], "service": ["awswaf:requests"], "monthly_spend_usd": [10.0]}))

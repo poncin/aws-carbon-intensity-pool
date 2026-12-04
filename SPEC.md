@@ -1,6 +1,6 @@
 # AWS carbon estimation model: specification
 
-Updated 2026-12-01 (script 0.3.21): AWS carbon model 4.0 published and planned, with `pull` warning about the services it reports on their own; usage valued at Cost Explorer's public on-demand cost where the lowest Price List price would undervalue it, licenses and engine premiums priced out, Shield-protected AWS WAF at its standard price, WAF valued on its requests tested and kept as an option, HPC instances fitted apart, weight power 0.5 by default, and Pricing Calculator workload estimates read by API and checked on a real account; since 0.3.6, previous-generation EC2 families fitted apart and dated by their move to Nitro hardware, a grid prior for the Region multipliers, and the 36-month findings. The [README](README.md) says how to use the tool, [FINDINGS.md](FINDINGS.md) has the full results and coefficient tables, and [PROTOCOL.md](PROTOCOL.md) the contribution rules.
+Updated 2026-12-03 (script 0.3.22): a read-only MCP server for agents on the spend-free runtime model, with an AgentCore proof of concept; 0.3.21: AWS carbon model 4.0 published and planned, with `pull` warning about the services it reports on their own; usage valued at Cost Explorer's public on-demand cost where the lowest Price List price would undervalue it, licenses and engine premiums priced out, Shield-protected AWS WAF at its standard price, WAF valued on its requests tested and kept as an option, HPC instances fitted apart, weight power 0.5 by default, and Pricing Calculator workload estimates read by API and checked on a real account; since 0.3.6, previous-generation EC2 families fitted apart and dated by their move to Nitro hardware, a grid prior for the Region multipliers, and the 36-month findings. The [README](README.md) says how to use the tool, [FINDINGS.md](FINDINGS.md) has the full results and coefficient tables, and [PROTOCOL.md](PROTOCOL.md) the contribution rules.
 
 ## Purpose
 
@@ -241,12 +241,15 @@ flowchart LR
 | `amortization` | EC2 instance coefficients period by period, Scope 2 apart from Scope 1+3, to test hardware write-off |
 | `regions` | Region multipliers against grid intensity and price level, and each Region held out and predicted from its grid |
 | `predict` | kgCO2e per month for a project file of Region, service or component, and list-price spend; or, for EC2, instance type and hours; or an AWS Pricing Calculator CSV export, or a Pricing Calculator workload estimate by API (`--estimate`, `--test-estimate` to check the API on an account); `--year` for family-age brackets, `--physical` to price previous-generation instances as their successor |
+| `runtime-model` | The model for serving: each feature's spend becomes its share of its bucket, account counts become bands; predictions are unchanged |
 | `export` | The shareable file: coefficients and standard errors, no spend; a coefficient the bootstrap does not pin down (at zero in more than 5% of draws, or missing from more than a fifth) is left out |
 | `validate` | Checks a contribution against the protocol and the schema |
 | `combine` | Pools contributions into `prior.json` and a readable report |
 | `simulate` | Synthetic companies with known coefficients, for testing |
 
 **Running in CloudShell.** CloudShell gives 2 GiB of memory, 1 GB of home storage and a 20 to 30 minute inactivity timeout ([specifications](https://docs.aws.amazon.com/cloudshell/latest/userguide/vm-specs.html)). `pull` saves every Cost Explorer page, compressed, and resumes after a timeout; once complete, it rebuilds the spend file without any AWS request. The spend file is streamed to disk and read as categories, and the fit drops rows by zero weight rather than copying the matrix.
+
+**For agents.** `mcp_server/` wraps `predict` in six read-only MCP tools (estimate, compare two versions, compare Regions, look up a coefficient, list services, describe the model) over Streamable HTTP. It loads only the runtime model and makes no AWS call. Library functions raise `EstimateError` rather than exit, return their warnings (`collect_warnings`), resolve common service and Region names (`resolve_service`, `resolve_region`), read projects from text (`project_from_text`), and give the bootstrap draws (`predict_project(..., return_draws=True)`), whose difference draw by draw is a comparison's range. A proof of concept deploys it on AgentCore Runtime behind AgentCore Gateway, with IAM authentication, for Ops Agent.
 
 **How contributions flow.** A company opens a pull request adding `contributions/<carbon model version>/<id>.json`. The check validates it with the target branch's validator and reports how much it moves each pooled value. On merge, `pooled/<version>/prior.json` and a report are rebuilt.
 
@@ -270,6 +273,7 @@ On a simulated estate where EC2 carbon follows normalized hours and two families
 3. **Bedrock with AWS.** Obtain explanations of how Bedrock emissions are allocated between Regions and between AWS- and Marketplace-billed usage. Model 4.0 takes Bedrock's carbon from the EC2 capacity it uses and splits it across models by price (section 4.2.4); whether Marketplace-billed models share in it is to be confirmed.
 4. **Recruit contributors.** Invite companies with large AWS estates to fit on their own data and open pull requests; around ten makes the pool pay off on rare services.
 5. **Operate.** Refit monthly after each carbon refresh, start a new folder when AWS publishes a new carbon model version, and add the estimate to the project intake template.
+6. **Agents.** Test the MCP server with Ops Agent ([mcp_server/README.md](mcp_server/README.md)). Then the design's other tools (usage lines priced through the Price List, Pricing Calculator workload estimates), the runtime model published to S3 after each fit, and access for editors through the company's identity provider.
 
 ## Sources
 

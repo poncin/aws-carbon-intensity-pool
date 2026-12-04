@@ -78,12 +78,12 @@ def test_a_project_file_is_still_read_as_one(model, tmp_path):
     assert list(m.read_project(path, model)["service"]) == ["AmazonRDS"]
     bad = tmp_path / "bad.csv"
     bad.write_text("Something else\na,b\n")
-    with pytest.raises(SystemExit, match="not a Pricing Calculator export"):
+    with pytest.raises(m.EstimateError, match="not a Pricing Calculator export"):
         m.read_project(bad, model)
 
 
 def test_unknown_regions_are_refused(model, tmp_path):
     path = tmp_path / "estimate.csv"
     path.write_text(EXPORT.replace("Europe (Paris)", "Moon (Base 1)"))
-    with pytest.raises(SystemExit, match="Moon"):
+    with pytest.raises(m.EstimateError, match="Moon"):
         m.read_project(path, model)

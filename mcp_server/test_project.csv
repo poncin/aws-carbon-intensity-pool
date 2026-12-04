@@ -1,0 +1,4 @@
+item,region,service,monthly_spend_usd,instance,monthly_hours
+app servers,eu-west-3,,,m7i.xlarge,1460
+database,eu-west-3,AmazonRDS,600,,
+storage,eu-west-3,AmazonS3,120,,

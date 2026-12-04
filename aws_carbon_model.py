@@ -47,6 +47,8 @@ Run `pull` from the AWS Organizations management (payer) account.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -58,6 +60,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
@@ -65,11 +68,51 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import nnls
 
-SCRIPT_VERSION = "0.3.21"
+SCRIPT_VERSION = "0.3.22"
 SCHEMA_VERSION = 1
 log = logging.getLogger("aws_carbon_model")
+
+
+def nnls(*args, **kwargs):
+    """SciPy's non-negative least squares, imported on first use: estimating needs no SciPy, so a server that only
+    predicts (the MCP server) ships without it."""
+    from scipy.optimize import nnls as _nnls
+    return _nnls(*args, **kwargs)
+
+
+class EstimateError(ValueError):
+    """A project the model cannot estimate as given (unknown service, nonfunctional Region, a line in the wrong
+    form). The CLI turns it into an exit with the same message; a server returns it to its caller."""
+
+
+_COLLECTED = contextvars.ContextVar("collected_warnings", default=None)
+
+
+class _WarningCollector(logging.Handler):
+    """Copies this module's warnings into the list collect_warnings() opened in the current context, so a caller
+    gets them with its result instead of only in the log."""
+
+    def emit(self, record):
+        bucket = _COLLECTED.get()
+        if bucket is not None:
+            msg = record.getMessage()
+            if msg not in bucket:
+                bucket.append(msg)
+
+
+log.addHandler(_WarningCollector(logging.WARNING))
+
+
+@contextlib.contextmanager
+def collect_warnings():
+    """with collect_warnings() as warnings: predict_project(...) -> the warnings logged meanwhile, each once."""
+    bucket: list[str] = []
+    token = _COLLECTED.set(bucket)
+    try:
+        yield bucket
+    finally:
+        _COLLECTED.reset(token)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -3984,16 +4027,112 @@ def known_service(model: dict, service: str) -> str:
     return service.split(":")[0]
 
 
-def calculator_project(path: Path, model: dict) -> pd.DataFrame:
+# Names a person, an assistant or a Terraform plan gives for a service -> the AWS product code or component the model
+# uses. Keys are compared lower-case, with spaces, hyphens and underscores alike.
+SERVICE_ALIASES = {
+    "ec2": "AmazonEC2", "amazon ec2": "AmazonEC2", "aws instance": "AmazonEC2", "aws launch template": "AmazonEC2",
+    "aws autoscaling group": "AmazonEC2",
+    "ebs": "AmazonEC2:ebs", "aws ebs volume": "AmazonEC2:ebs", "gp3": "AmazonEC2:ebs", "gp2": "AmazonEC2:ebs",
+    "snapshot": "AmazonEC2:snapshot", "ebs snapshot": "AmazonEC2:snapshot", "aws ebs snapshot": "AmazonEC2:snapshot",
+    "nat": "AmazonEC2:nat", "nat gateway": "AmazonEC2:nat", "aws nat gateway": "AmazonEC2:nat",
+    "data transfer": "AmazonEC2:transfer",
+    "s3": "AmazonS3", "aws s3 bucket": "AmazonS3", "s3 standard": "AmazonS3:storage",
+    "s3 infrequent access": "AmazonS3:infrequent", "standard ia": "AmazonS3:infrequent",
+    "s3 standard ia": "AmazonS3:infrequent", "glacier instant retrieval": "AmazonS3:instant-archive",
+    "glacier flexible retrieval": "AmazonS3:archive", "glacier": "AmazonS3:archive",
+    "glacier deep archive": "AmazonS3:deep-archive", "deep archive": "AmazonS3:deep-archive",
+    "rds": "AmazonRDS", "aws db instance": "AmazonRDS", "aws rds cluster": "AmazonRDS", "aurora": "AmazonRDS",
+    "postgres": "AmazonRDS", "postgresql": "AmazonRDS", "mysql": "AmazonRDS", "mariadb": "AmazonRDS",
+    "dynamodb": "AmazonDynamoDB", "aws dynamodb table": "AmazonDynamoDB",
+    "lambda": "AWSLambda", "aws lambda function": "AWSLambda",
+    "elb": "AWSELB", "alb": "AWSELB", "nlb": "AWSELB", "load balancer": "AWSELB", "aws lb": "AWSELB",
+    "aws alb": "AWSELB", "aws elb": "AWSELB",
+    "cloudfront": "AmazonCloudFront", "aws cloudfront distribution": "AmazonCloudFront",
+    "elasticache": "AmazonElastiCache", "redis": "AmazonElastiCache", "valkey": "AmazonElastiCache",
+    "aws elasticache cluster": "AmazonElastiCache", "aws elasticache replication group": "AmazonElastiCache",
+    "memorydb": "AmazonMemoryDB",
+    "efs": "AmazonEFS", "aws efs file system": "AmazonEFS", "fsx": "AmazonFSx",
+    "eks": "AmazonEKS", "aws eks cluster": "AmazonEKS", "ecs": "AmazonECS", "fargate": "AmazonECS",
+    "aws ecs service": "AmazonECS",
+    "opensearch": "AmazonES", "elasticsearch": "AmazonES", "aws opensearch domain": "AmazonES",
+    "redshift": "AmazonRedshift", "aws redshift cluster": "AmazonRedshift",
+    "sagemaker": "AmazonSageMaker", "bedrock": "AmazonBedrock",
+    "cloudwatch": "AmazonCloudWatch", "aws cloudwatch log group": "AmazonCloudWatch",
+    "vpc": "AmazonVPC", "aws vpc endpoint": "AmazonVPC", "privatelink": "AmazonVPC", "transit gateway": "AmazonVPC",
+    "aws ec2 transit gateway": "AmazonVPC",
+    "route53": "AmazonRoute53", "route 53": "AmazonRoute53", "aws route53 zone": "AmazonRoute53",
+    "kms": "awskms", "aws kms key": "awskms", "waf": "awswaf", "aws wafv2 web acl": "awswaf",
+    "athena": "AmazonAthena", "glue": "AWSGlue", "kinesis": "AmazonKinesis",
+    "sqs": "AWSQueueService", "aws sqs queue": "AWSQueueService", "sns": "AmazonSNS",
+    "secrets manager": "AWSSecretsManager", "aws secretsmanager secret": "AWSSecretsManager",
+    "guardduty": "AmazonGuardDuty", "config": "AWSConfig", "backup": "AWSBackup",
+    "api gateway": "AmazonApiGateway", "aws api gateway rest api": "AmazonApiGateway",
+    "aws apigatewayv2 api": "AmazonApiGateway",
+}
+_PRODUCT_CODE_RE = re.compile(r"^(Amazon|AWS|aws)[A-Za-z0-9]+(:[a-z0-9-]+)?(@Other)?(/[a-z0-9-]+)?$")
+_REGION_CODE_RE = re.compile(r"^[a-z]{2}(-[a-z]+)+-\d+$")
+
+
+def _alias_key(name: str) -> str:
+    return re.sub(r"[\s_\-]+", " ", _plain(name)).strip()
+
+
+def resolve_service(model: dict, name: str) -> str:
+    """A service as a person or an assistant names it -> the product code or component the model uses: product codes
+    and the model's features as they are (any case), common names and Terraform resource types through
+    SERVICE_ALIASES. An unknown name raises EstimateError with the closest valid names."""
+    import difflib
+    text = str(name or "").strip()
+    if not text:
+        raise EstimateError("A line has no service: give a product code such as AmazonRDS, or a common name such as RDS")
+    known = {feature_base(f) for f in model.get("features", [])} | set(model.get("service_mix", {}))
+    by_lower = {k.lower(): k for k in known | set(SERVICE_ALIASES.values())}
+    if text.lower() in by_lower:
+        return by_lower[text.lower()]
+    key = _alias_key(text)
+    if key in SERVICE_ALIASES:
+        return SERVICE_ALIASES[key]
+    if _PRODUCT_CODE_RE.match(text):  # a product code the model has no data for: the long tail covers it
+        return text
+    close = difflib.get_close_matches(key, list(SERVICE_ALIASES) + sorted(k.lower() for k in known), n=4, cutoff=0.6)
+    names = list(dict.fromkeys(SERVICE_ALIASES.get(c, by_lower.get(c, c)) for c in close))
+    hint = f"; closest: {', '.join(names)}" if names else ""
+    raise EstimateError(f"Unknown service '{text}': give an AWS product code (AmazonRDS) or a common name (RDS){hint}")
+
+
+def resolve_region(name: str) -> str:
+    """A Region code (eu-west-3), its name as the Price List shows it (Europe (Paris)), or its city (Paris) -> its
+    code. An unknown name raises EstimateError with the closest codes."""
+    import difflib
+    text = str(name or "").strip()
+    if text.lower() in ("global", "") or _REGION_CODE_RE.match(text.lower()):
+        return text.lower() or "global"
+    codes = region_codes()
+    plain = _plain(text)
+    if plain in codes:
+        return codes[plain]
+    if GRID_FILE.exists():
+        grid = pd.read_csv(GRID_FILE)[["region", "location"]]
+        hits = [code for code, loc in grid.itertuples(index=False) if plain and plain in _plain(loc)]
+        if len(set(hits)) == 1:
+            return hits[0]
+    close = difflib.get_close_matches(plain, list(codes), n=3, cutoff=0.5)
+    hint = f"; closest: {', '.join(sorted({codes[c] for c in close}))}" if close else ""
+    raise EstimateError(f"Unknown Region '{text}': give a Region code such as eu-west-3{hint}")
+
+
+def calculator_project(path: Path | str, model: dict, text: str | None = None) -> pd.DataFrame:
     """An AWS Pricing Calculator CSV export as a project: one line per estimate row, its Region and service mapped to
     the model's codes, at its monthly cost. EC2 rows that name an instance type become instance lines (type and
-    hours), whatever pricing option the estimate used; what the row costs beyond the instances goes to EBS."""
+    hours), whatever pricing option the estimate used; what the row costs beyond the instances goes to EBS.
+    text: the export's content, read instead of path (path then only names it in messages)."""
     import csv
-    rows = list(csv.reader(Path(path).read_text(encoding="utf-8-sig").splitlines()))
+    content = text.lstrip("\ufeff") if text is not None else Path(path).read_text(encoding="utf-8-sig")
+    rows = list(csv.reader(content.splitlines()))
     head = next((i for i, r in enumerate(rows) if {"region", "service"} <= {_plain(c) for c in r}
                  and any(_plain(c).startswith("monthly") for c in r)), None)
     if head is None:
-        raise SystemExit(f"{path}: no Region, Service and Monthly columns: not a Pricing Calculator export")
+        raise EstimateError(f"{path}: no Region, Service and Monthly columns: not a Pricing Calculator export")
     cols = [_plain(c) for c in rows[head]]
     col = lambda *names: next((i for i, c in enumerate(cols) if any(c.startswith(n) for n in names)), None)
     i_reg, i_svc, i_mon = col("region"), col("service"), col("monthly")
@@ -4011,7 +4150,7 @@ def calculator_project(path: Path, model: dict) -> pd.DataFrame:
         region_name, svc_name, summary = get(i_reg), get(i_svc), get(i_cfg)
         region = names.get(_plain(region_name))
         if region is None:
-            raise SystemExit(f"{path}: Region '{region_name}' not recognized")
+            raise EstimateError(f"{path}: Region '{region_name}' not recognized")
         service = next((code for rx, code in CALCULATOR_SERVICES if re.search(rx, _plain(svc_name))), svc_name.strip())
         if service == "AmazonVPC" and re.search(r"nat gateway", summary, re.I):
             service = "AmazonEC2:nat"
@@ -4269,10 +4408,18 @@ def test_workload_estimate(session, model: dict, cache_path: Path | None = None,
 def read_project(path: Path, model: dict) -> pd.DataFrame:
     """A project CSV (region, service, monthly_spend_usd; or region, instance, monthly_hours), or an AWS Pricing
     Calculator CSV export."""
-    first = Path(path).read_text(encoding="utf-8-sig").splitlines()[:1]
-    if first and _plain(first[0].split(",")[0]).strip('"') == "region":  # a project file starts with its header
-        return pd.read_csv(path)
-    return calculator_project(path, model)
+    return project_from_text(Path(path).read_text(encoding="utf-8-sig"), model, name=str(path))
+
+
+def project_from_text(text: str, model: dict, name: str = "project") -> pd.DataFrame:
+    """read_project on content rather than a file: a project CSV, or a Pricing Calculator CSV export."""
+    import io
+    text = text.lstrip("\ufeff")
+    first = text.splitlines()[:1]
+    header = {_plain(c).strip().strip('"') for c in first[0].split(",")} if first else set()
+    if "region" in header and header & {"monthly_spend_usd", "monthly_hours"}:  # a project file, columns in any order
+        return pd.read_csv(io.StringIO(text), dtype={"item": str, "service": str, "instance": str})
+    return calculator_project(name, model, text=text)
 
 
 def instance_line(model: dict, region: str, instance: str, hours: float, year: int | None = None,
@@ -4287,12 +4434,12 @@ def instance_line(model: dict, region: str, instance: str, hours: float, year: i
     mt = re.fullmatch(r"(?P<family>[a-z0-9-]+)\.(?P<size>[a-z0-9-]+)", instance)
     factor = instance_factor(mt["family"], mt["size"]) if mt else None
     if factor is None or not np.isfinite(hours):
-        raise SystemExit(f"Instance '{instance}': give an instance type with a numbered size (m5.24xlarge rather "
+        raise EstimateError(f"Instance '{instance}': give an instance type with a numbered size (m5.24xlarge rather "
                          "than m5.metal) and monthly_hours")
     hp = model.get("ec2_hour_price") or {}
     known = hp.get("features", {})
     if not known:
-        raise SystemExit(f"Instance '{instance}': the model has no instance-hours (fitted on a pull without them); "
+        raise EstimateError(f"Instance '{instance}': the model has no instance-hours (fitted on a pull without them); "
                          "give monthly_spend_usd for this line instead")
     index = hp.get("region_index", {}).get(region, 1.0)
     price = lambda f: known[f].get(region) or known[f]["all"] * index
@@ -4340,17 +4487,22 @@ def line_kg(model: dict, parts, usd: float) -> float:
                            for base, share in parts for f in feats if feature_base(f) == base))
 
 
-def predict_project(model: dict, project: pd.DataFrame, year: int | None = None, physical: bool = False) -> pd.DataFrame:
+def predict_project(model: dict, project: pd.DataFrame, year: int | None = None, physical: bool = False,
+                    return_draws: bool = False):
     """project columns: region, service (AWS product code), monthly_spend_usd (list price). An EC2 line can give
     instance (m7i.xlarge) and monthly_hours instead of service and spend.
 
     A previous-generation instance that AWS's figures, as fitted, carry at under half its current successor's
     carbon for the same hours (t2 after its move to Nitro hardware) gets a warning; with physical, it is priced as
-    that successor instead (t2.micro as t3.micro), as the power its hours still draw would be."""
+    that successor instead (t2.micro as t3.micro), as the power its hours still draw would be.
+
+    Every line draws its own random numbers (pooled coefficients, grid-prior multipliers), seeded from its Region and
+    service, so a line's band does not depend on the other lines of the project. With return_draws, the result is
+    (table, draws per line, draws of the total), each draw from the same bootstrap fit for every line and every
+    project: the difference of two projects' totals, draw by draw, is the difference's own distribution."""
     feats = {f: i for i, f in enumerate(model["features"])}
     regs = {r: i for i, r in enumerate(model["regions"])}
     low_conf = set(model.get("low_confidence_features", []))
-    rng = np.random.default_rng(0)
     warned, rows = set(), []
 
     def warn(msg):
@@ -4365,15 +4517,17 @@ def predict_project(model: dict, project: pd.DataFrame, year: int | None = None,
     nonfunctional = excluded_regions(model.get("settings", {}))
     for _, line in project.iterrows():
         region, service = norm_region(line["region"]), _text(line.get("service")).strip()
+        instance_key = _text(line.get("instance")).strip()
+        rng = np.random.default_rng(zlib.crc32(f"{region}|{service}|{instance_key}".encode()))
         if region in nonfunctional:
-            raise SystemExit(f"Region {region} is flagged nonfunctional in this model (--exclude-regions): no estimate")
+            raise EstimateError(f"Region {region} is flagged nonfunctional in this model (--exclude-regions): no estimate")
         basis = model.get("waf_basis", "list")
         if service == WAF_SERVICE and basis == "requests":
-            raise SystemExit(f"This model values AWS WAF on its requests: give the line as {WAF_REQUESTS_FEATURE}, "
+            raise EstimateError(f"This model values AWS WAF on its requests: give the line as {WAF_REQUESTS_FEATURE}, "
                              f"with requests a month x ${WAF_REQUEST_USD * 1e6:.2f} per million plus premium requests "
                              f"(Bot Control, Fraud Control) x ${WAF_PREMIUM_USD * 1e6:.2f} per million")
         if service == WAF_REQUESTS_FEATURE and basis != "requests":
-            raise SystemExit(f"This model values AWS WAF at its list price: give the line as {WAF_SERVICE}")
+            raise EstimateError(f"This model values AWS WAF at its list price: give the line as {WAF_SERVICE}")
         instance = _text(line.get("instance")).strip()
         given = None  # an instance line's features, decided by instance_line
         priced_as = ""
@@ -4386,7 +4540,7 @@ def predict_project(model: dict, project: pd.DataFrame, year: int | None = None,
                 alt = f"{SUCCESSORS[fam]}.{size}"
                 try:
                     alt_given, alt_spend = instance_line(model, region, alt, hours, year, quiet=True)
-                except SystemExit:
+                except EstimateError:
                     alt_given = None
                 k_alt = line_kg(model, alt_given, alt_spend) if alt_given else 0.0
                 ratio = line_kg(model, given, spend) / k_alt if k_alt > 0 else None
@@ -4480,7 +4634,7 @@ def predict_project(model: dict, project: pd.DataFrame, year: int | None = None,
                     elif bucket == "Other":  # no long tail either: the Other bucket's average, by spend
                         same = [f for f in feats if model["feature_bucket"][f] == "Other" and not regionless.get(f)]
                         if not same:
-                            raise SystemExit(f"Unknown service '{base}' and no Other coefficient to fall back on")
+                            raise EstimateError(f"Unknown service '{base}' and no Other coefficient to fall back on")
                         sp = np.array([model.get("feature_spend", {}).get(f, 1.0) for f in same], float)
                         used = list(zip(same, sp / sp.sum()))
                         sources.add("bucket average")
@@ -4488,7 +4642,11 @@ def predict_project(model: dict, project: pd.DataFrame, year: int | None = None,
                     else:
                         known = sorted({feature_base(f) for f in feats if model["feature_bucket"][f] == bucket}
                                        | set(s for s in mixes if bucket_of(s) == bucket))
-                        raise SystemExit(f"Unknown service '{base}' for bucket {bucket}; use one of {known}")
+                        if not known:
+                            raise EstimateError(f"'{base}': the model has no {bucket} coefficient (the fitted "
+                                                f"accounts had no {bucket} usage)")
+                        raise EstimateError(f"Unknown service '{base}' for bucket {bucket}; use one of "
+                                            f"{', '.join(known)}")
                 for f, share in used:
                     j = feats[f]
                     add(f, weight * share * p["beta"][j], dw * share * np.array([d[j] for d in p["beta_draws"]], float),
@@ -4546,15 +4704,48 @@ def predict_project(model: dict, project: pd.DataFrame, year: int | None = None,
     if draws and len(draws) == len(out):
         total["total_kg_p5"], total["total_kg_p95"] = np.percentile(np.sum(draws, axis=0), [5, 95])
     total["low_confidence"] = bool(out["low_confidence"].any())
-    return pd.concat([out.drop(columns="_draws"), pd.DataFrame([total])], ignore_index=True)
+    table = pd.concat([out.drop(columns="_draws"), pd.DataFrame([total])], ignore_index=True)
+    if not return_draws:
+        return table
+    line_draws = list(out["_draws"])
+    total_draws = np.sum(draws, axis=0) if draws and len(draws) == len(out) else None
+    return table, line_draws, total_draws
 
 
 # ---------------------------------------------------------------------------
 # Export and validate (contribution files)
 # ---------------------------------------------------------------------------
 
+def runtime_model(model: dict) -> dict:
+    """model.json without the estate's spend, for servers and pipelines that only predict.
+
+    predict uses feature_spend only as weights between the features of one bucket (an EC2 instance line split by
+    your own component mix, a service split by your use of its parts, the bucket average for an unknown service),
+    so each amount becomes its share of its bucket's spend and every estimate stays the same. Account counts,
+    which predict does not use, become the bands contribution files use. Everything else is kept: coefficients and
+    their bootstrap draws, Region multipliers and the grid prior, list price per normalized hour, mixes, versions."""
+    if model.get("runtime"):
+        return model
+    out = json.loads(json.dumps(model))
+    spend = out.pop("feature_spend", {}) or {}
+    buckets = out.get("feature_bucket", {})
+    totals: dict = {}
+    for f, v in spend.items():
+        totals[buckets.get(f, "Other")] = totals.get(buckets.get(f, "Other"), 0.0) + max(float(v), 0.0)
+    out["feature_spend"] = {f: (max(float(v), 0.0) / totals[buckets.get(f, "Other")]
+                                if totals.get(buckets.get(f, "Other")) else 0.0) for f, v in spend.items()}
+    out["accounts"] = account_band(int(model.get("accounts", 0)))
+    out["feature_accounts"] = {f: account_band(int(n)) for f, n in model.get("feature_accounts", {}).items()}
+    out["region_accounts"] = {r: account_band(int(n)) for r, n in model.get("region_accounts", {}).items()}
+    out["runtime"] = {"from_script_version": model.get("script_version"), "script_version": SCRIPT_VERSION,
+                      "feature_spend": "share of its bucket's list-price spend"}
+    return out
+
+
 def export_contribution(model: dict, contributor: str) -> dict:
     """Coefficients on the log scale with standard errors. No spend, no account ids."""
+    if model.get("runtime"):
+        raise SystemExit("This is a runtime model, without account counts: export from the full model.json")
     if model.get("price_basis") != "list":
         raise SystemExit(f"Only models with at least {100 * LIST_SHARE_MIN:.0f}% of spend at public list price can be exported.")
     if not CONTRIBUTOR_RE.match(contributor):
@@ -5013,6 +5204,15 @@ def _fit_settings(args) -> Settings:
 
 
 def main(argv=None):
+    """The command line. An EstimateError, which the library raises for a project it cannot estimate as given,
+    ends the command with its message, as an exit did before 0.3.22."""
+    try:
+        return _main(argv)
+    except EstimateError as e:
+        raise SystemExit(str(e)) from None
+
+
+def _main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version", version=SCRIPT_VERSION)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -5162,6 +5362,10 @@ def main(argv=None):
     pe.add_argument("--contributor", required=True, help="pseudonymous id, e.g. acme-energy")
     pe.add_argument("--out", type=Path, help="default: contributions/<model version>/<contributor>.json")
 
+    prt = sub.add_parser("runtime-model", help="write model.json without spend, for servers and pipelines that predict")
+    prt.add_argument("--model", default="model/model.json", type=Path)
+    prt.add_argument("--out", type=Path, help="default: runtime_model.json next to the model")
+
     pv = sub.add_parser("validate", help="check contribution files against the protocol")
     pv.add_argument("files", nargs="+", type=Path)
 
@@ -5274,6 +5478,12 @@ def main(argv=None):
         out.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
         n = sum(len(g["services"]) for g in doc["scope_groups"].values())
         print(f"Wrote {out}: {n} service coefficients, no spend. Check it with: validate {out}")
+
+    elif args.cmd == "runtime-model":
+        out = args.out or args.model.with_name("runtime_model.json")
+        out.write_text(json.dumps(runtime_model(json.loads(args.model.read_text()))))
+        print(f"Wrote {out}: the model without spend (shares within each bucket) and with account bands, "
+              f"for the MCP server and pipelines")
 
     elif args.cmd == "validate":
         failed = 0

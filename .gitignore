@@ -8,6 +8,7 @@ demo/
 /carbon.csv
 /spend.csv
 estimate*.csv
+runtime_model*.json
 
 __pycache__/
 *.pyc

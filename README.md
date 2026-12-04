@@ -154,6 +154,10 @@ python aws_carbon_model.py predict --model model/model.json --test-estimate     
 - **From the public calculator.** Save the estimate there with a shareable link, then in the console open Pricing Calculator → Workload estimates → Create, and Add → Previously saved estimates with that link; Savings Plans and reservations are not imported, which suits the model. Choose before-discount rates, so usage the Price List cannot price takes AWS's public cost rather than your discounted one.
 - **Checking.** `--test-estimate` creates a small workload estimate of known usage in Paris (an m7i.xlarge Linux instance and an Application Load Balancer all month, 100 GB of gp3, 1,000 GB in S3 Standard, a db.r6g.large PostgreSQL instance), reads it back, prints what came back with four checks (location, monthly quantities, status, cost against the Price List), deletes it (`--keep-test-estimate` keeps it) and predicts it: `predict` reads quantities as monthly (730 hours a month, as the calculator does) and a location as a Region code or name, else the usage type's prefix, and the test checks both on your account. It also needs `bcm-pricing-calculator:CreateWorkloadEstimate`, `BatchCreateWorkloadEstimateUsage` and `DeleteWorkloadEstimate`. For a real estimate, `--estimate-lines lines.csv` writes the same view of its usage lines, and the log compares the estimate's cost with the Price List value of its usage, service by service: near 100% at before-discount rates for usage without a license, above it for licenses, engine premiums and load balancers.
 
+### For agents: the MCP server
+
+[mcp_server/](mcp_server/README.md) serves `predict` as read-only MCP tools, for AWS Ops Agent and other MCP clients: a project's estimate, the change between two versions of it, the same project in other Regions, and coefficient lookups. It works from the runtime model (`runtime-model`), which holds each feature's share of its bucket instead of spend, so the estimates are identical and no spend leaves your machine. A proof of concept deploys it on Amazon Bedrock AgentCore from CloudShell.
+
 ## Contributing coefficients
 
 See [PROTOCOL.md](PROTOCOL.md). In short: fit on 12 months of list-price data, `export`, `validate`, and open a pull request adding `contributions/<AWS carbon model version>/<your-id>.json`. The check reports how much your file moves the pooled values. On merge, `pooled/<version>/prior.json` and `report.md` are rebuilt.
@@ -169,6 +173,7 @@ See [PROTOCOL.md](PROTOCOL.md). In short: fit on 12 months of list-price data, `
 | `amortization` | EC2 instance coefficients period by period, Scope 2 apart from Scope 1+3, to test hardware write-off |
 | `regions` | Region multipliers against grid intensity and price level, and each Region held out and predicted from its grid |
 | `predict` | Monthly kgCO2e for a project CSV, an AWS Pricing Calculator CSV export, or a Pricing Calculator workload estimate read by API |
+| `runtime-model` | Writes the model without spend (shares within each bucket, account bands) for the MCP server and pipelines |
 | `export` | Writes the shareable contribution file: coefficients and standard errors only |
 | `validate` | Checks contribution files against the protocol and the JSON schema |
 | `combine` | Pools contribution files into `prior.json`, with a Markdown report and a comparison mode |
@@ -186,6 +191,7 @@ grid/grid_intensity.csv           grid carbon intensity per AWS Region, with sou
 contributions/<version>/<id>.json one file per contributor and AWS carbon model version
 pooled/<version>/                 prior.json and report.md, rebuilt on every merge
 examples/                         a sample project and a synthetic contribution
+mcp_server/                       MCP server for agents, its AgentCore deployment and an Ops Agent skill
 tests/                            tests on simulated companies and stubbed AWS responses
 ```
 
