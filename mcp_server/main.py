@@ -1,5 +1,8 @@
 """MCP server for the carbon intensity model: what AWS Sustainability will report for a project, read-only.
 
+EXPERIMENTAL, mainly scaffolding: not yet run against AWS or with Ops Agent; tool names, inputs and responses will
+change. The estimates are the library's predict_project, unchanged.
+
 Runs on Amazon Bedrock AgentCore Runtime (MCP protocol, Streamable HTTP, stateless, 0.0.0.0:8000/mcp), behind an
 AgentCore Gateway, or locally for development:
 

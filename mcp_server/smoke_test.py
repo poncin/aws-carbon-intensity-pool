@@ -1,4 +1,5 @@
 """Calls the carbon-estimate MCP server the way an agent does: initialize, list the tools, call each one.
+Part of the experimental MCP scaffolding.
 
     python mcp_server/smoke_test.py --url http://localhost:8000/mcp              # local server, no signing
     python mcp_server/smoke_test.py --state ~/carbon-mcp-poc.json --via runtime   # AgentCore Runtime, SigV4

@@ -1,5 +1,8 @@
 """Deploys the carbon-estimate MCP server on AgentCore Runtime behind an AgentCore Gateway, for a proof of concept.
 
+EXPERIMENTAL scaffolding: written against the AgentCore API definitions, not yet run against AWS. Use a sandbox
+account, and teardown.py when done.
+
     python mcp_server/deploy.py --model model/model.json                 # build, upload, create or update everything
     python mcp_server/deploy.py --model model/model.json --build-only    # the package alone, to check it
 

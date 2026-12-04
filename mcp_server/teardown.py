@@ -1,4 +1,5 @@
 """Removes what deploy.py created, from the state file it wrote: target, gateway, runtime, roles, package, bucket.
+Part of the experimental MCP scaffolding.
 
     python mcp_server/teardown.py            # lists what it will delete and asks
     python mcp_server/teardown.py --yes

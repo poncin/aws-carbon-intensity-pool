@@ -11,6 +11,9 @@ description: Estimates the carbon AWS Sustainability will report (location-based
 The tools return what AWS Sustainability will report for given lines, estimated from one company's fitted model. They
 make no AWS call and do not look at the account: you give them the lines.
 
+The tools are experimental: when a figure is meant for a report or a decision, say that it comes from an experimental
+tool.
+
 ## Which tool
 
 | Question | Tool |

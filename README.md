@@ -154,9 +154,9 @@ python aws_carbon_model.py predict --model model/model.json --test-estimate     
 - **From the public calculator.** Save the estimate there with a shareable link, then in the console open Pricing Calculator → Workload estimates → Create, and Add → Previously saved estimates with that link; Savings Plans and reservations are not imported, which suits the model. Choose before-discount rates, so usage the Price List cannot price takes AWS's public cost rather than your discounted one.
 - **Checking.** `--test-estimate` creates a small workload estimate of known usage in Paris (an m7i.xlarge Linux instance and an Application Load Balancer all month, 100 GB of gp3, 1,000 GB in S3 Standard, a db.r6g.large PostgreSQL instance), reads it back, prints what came back with four checks (location, monthly quantities, status, cost against the Price List), deletes it (`--keep-test-estimate` keeps it) and predicts it: `predict` reads quantities as monthly (730 hours a month, as the calculator does) and a location as a Region code or name, else the usage type's prefix, and the test checks both on your account. It also needs `bcm-pricing-calculator:CreateWorkloadEstimate`, `BatchCreateWorkloadEstimateUsage` and `DeleteWorkloadEstimate`. For a real estimate, `--estimate-lines lines.csv` writes the same view of its usage lines, and the log compares the estimate's cost with the Price List value of its usage, service by service: near 100% at before-discount rates for usage without a license, above it for licenses, engine premiums and load balancers.
 
-### For agents: the MCP server
+### For agents: the MCP server (experimental)
 
-[mcp_server/](mcp_server/README.md) serves `predict` as read-only MCP tools, for AWS Ops Agent and other MCP clients: a project's estimate, the change between two versions of it, the same project in other Regions, and coefficient lookups. It works from the runtime model (`runtime-model`), which holds each feature's share of its bucket instead of spend, so the estimates are identical and no spend leaves your machine. A proof of concept deploys it on Amazon Bedrock AgentCore from CloudShell.
+**Experimental, and mainly scaffolding:** not yet run against AWS or with Ops Agent, and its tools will change. [mcp_server/](mcp_server/README.md) serves `predict` as read-only MCP tools, for AWS Ops Agent and other MCP clients: a project's estimate, the change between two versions of it, the same project in other Regions, and coefficient lookups. It works from the runtime model (`runtime-model`), which holds each feature's share of its bucket instead of spend, so the estimates are identical and no spend leaves your machine. A proof of concept deploys it on Amazon Bedrock AgentCore from CloudShell.
 
 ## Contributing coefficients
 
@@ -191,7 +191,7 @@ grid/grid_intensity.csv           grid carbon intensity per AWS Region, with sou
 contributions/<version>/<id>.json one file per contributor and AWS carbon model version
 pooled/<version>/                 prior.json and report.md, rebuilt on every merge
 examples/                         a sample project and a synthetic contribution
-mcp_server/                       MCP server for agents, its AgentCore deployment and an Ops Agent skill
+mcp_server/                       experimental: MCP server scaffolding for agents, AgentCore deployment, Ops Agent skill
 tests/                            tests on simulated companies and stubbed AWS responses
 ```
 

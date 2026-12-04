@@ -1,4 +1,10 @@
-# Carbon estimate MCP server (proof of concept)
+# Carbon estimate MCP server (experimental)
+
+> **Experimental, and mainly scaffolding.** This folder wires the tool into agents: the MCP plumbing, an AgentCore
+> deployment, a smoke test and an Ops Agent test plan. It has not yet run against AWS or with Ops Agent. Tool names,
+> inputs and responses will change without notice, and nothing here is built for production: no rate limits, no
+> model publication, IAM authentication only, detailed gateway errors on. The estimates are the CLI's `predict`,
+> unchanged; what is experimental is how they are served.
 
 The tool's estimates as MCP tools, for AWS Ops Agent and other MCP clients: what AWS Sustainability will report
 (location-based) for a project, a change to it or a Region choice. Read-only, and the server makes no AWS call.
