@@ -3,9 +3,10 @@ import json
 import sys
 from pathlib import Path
 
-import boto3
 import pytest
-from botocore.stub import Stubber
+
+boto3 = pytest.importorskip("boto3")
+from botocore.stub import Stubber  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))

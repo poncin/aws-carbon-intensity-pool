@@ -17,7 +17,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt pytest jsonschema boto3 duckdb sqlglot
+      # mcp_server/requirements.txt carries the mcp pin, so the MCP tests run here instead of skipping
+      - run: pip install -r requirements.txt -r mcp_server/requirements.txt pytest jsonschema boto3 duckdb sqlglot
       - run: pytest -q
 
   check-contributions:

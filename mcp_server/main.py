@@ -38,7 +38,7 @@ from mcp.types import ToolAnnotations  # noqa: E402
 log = logging.getLogger("carbon_mcp")
 MAX_LINES = 500
 MAX_CSV_BYTES = 1_000_000
-FLAGGED_NETWORK_VARIANTS = {"r5dn", "r6idn", "m5dn", "m5zn"}  # FINDINGS.md: two workloads on these ran ~3x
+FLAGGED_NETWORK_VARIANTS = {"r5dn", "r6idn", "m5zn"}  # FINDINGS.md: two workloads on these ran ~3x (m5n and c5n did not)
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 
 GUIDANCE = (
@@ -135,6 +135,25 @@ def calculator_project(text: str, md: dict) -> pd.DataFrame:
         raise ToolError(str(e)) from None
     if len(project) > MAX_LINES:
         raise ToolError(f"At most {MAX_LINES} lines per call")
+    return checked(project)
+
+
+def checked(project: pd.DataFrame) -> pd.DataFrame:
+    """Every line needs a usable quantity: a finite spend, or an instance with finite hours. A blank cell reaches
+    pandas as NaN, which would otherwise pass through the fit as a null total and break the response instead."""
+    def num(name):  # a column the project file need not carry at all
+        if name not in project.columns:
+            return pd.Series(np.nan, index=project.index, dtype="float64")
+        return pd.to_numeric(project[name], errors="coerce")
+    inst = (project["instance"].fillna("") if "instance" in project.columns
+            else pd.Series("", index=project.index, dtype=object)).astype(str).str.strip()
+    hours, spend = num("monthly_hours"), num("monthly_spend_usd")
+    ok = np.where(inst != "", np.isfinite(hours), np.isfinite(spend))
+    if not ok.all():
+        flagged = np.flatnonzero(~ok)
+        bad = ", ".join(str(i + 1) for i in flagged[:5]) + (", ..." if len(flagged) > 5 else "")
+        raise ToolError(f"{'line' if len(flagged) == 1 else 'lines'} {bad}: give monthly_spend_usd, "
+                        f"or an instance and monthly_hours")
     return project
 
 
@@ -257,8 +276,10 @@ def compare_projects(base: list[Line], proposed: list[Line]) -> dict[str, Any]:
 
     def by_key(t):
         t = t[t["region"] != "TOTAL"]
-        key = t["region"] + " " + np.where(t["instance"].fillna("").astype(str) != "",
-                                           t["instance"].fillna("").astype(str), t["service"].fillna("").astype(str))
+        # predict_project gives an "instance" column only when a line is an instance line
+        inst = (t["instance"] if "instance" in t.columns else pd.Series("", index=t.index)).fillna("").astype(str)
+        svc = t["service"].fillna("").astype(str)
+        key = t["region"] + " " + np.where(inst != "", inst, svc)
         return t.groupby(key)["total_kg"].sum()
     kb, kp = by_key(tb), by_key(tp)
     keys = sorted(set(kb.index) | set(kp.index))
