@@ -145,12 +145,18 @@ def main(argv=None):
 
     data, err, text = c.call(names["estimate_project"], {"lines": PROJECT})
     check("estimate_project", not err and data and data["total"]["total_kg"] > 0, data["summary"] if data else text)
-    if data:
-        check("every line has a range", all(d["range_kg"][0] <= d["total_kg"] <= d["range_kg"][1] for d in data["lines"]))
+    if data:  # a line without bootstrap draws reports a null range: report that rather than raising on it
+        ranged = [d for d in data["lines"] if d["total_kg"] is not None and None not in d["range_kg"]]
+        check("every line has a range",
+              len(ranged) == len(data["lines"])
+              and all(d["range_kg"][0] <= d["total_kg"] <= d["range_kg"][1] for d in ranged),
+              f"{len(ranged)} of {len(data['lines'])} lines carry a 5 to 95% range")
 
     data, err, text = c.call(names["compare_projects"], {"base": PROJECT, "proposed": PROPOSED})
-    check("compare_projects", not err and data and data["change"]["total_kg"] < 0
-          and data["change"]["range_kg"][0] <= data["change"]["total_kg"] <= data["change"]["range_kg"][1],
+    change = (data or {}).get("change") or {}
+    lo, hi = (change.get("range_kg") or [None, None])  # absent when either side has no draws
+    check("compare_projects", not err and change.get("total_kg") is not None and change["total_kg"] < 0
+          and (lo is None or lo <= change["total_kg"] <= hi),
           data["summary"] if data else text)
 
     data, err, text = c.call(names["compare_regions"], {"lines": PROJECT, "regions": ["eu-west-3", "eu-north-1",

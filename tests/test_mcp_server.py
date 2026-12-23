@@ -9,7 +9,6 @@ import time
 import urllib.request
 from pathlib import Path
 
-import anyio
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +17,7 @@ import aws_carbon_model as m  # noqa: E402
 import test_instance_hours as t  # noqa: E402
 
 mcp_sdk = pytest.importorskip("mcp")
+anyio = pytest.importorskip("anyio")  # an mcp dependency: skip with it, rather than fail collection without it
 from mcp import Client  # noqa: E402
 
 import main as server  # noqa: E402
@@ -112,6 +112,16 @@ def test_the_change_is_the_line_that_changed():
     assert data["by_line"][0]["line"] == "eu-west-1 AmazonRDS"
 
 
+def test_a_comparison_without_an_instance_line():
+    """predict_project gives an "instance" column only for an instance line, so a spend-only project has none."""
+    data, err, text = call("compare_projects", {"base": [RDS, S3],
+                                                "proposed": [{**RDS, "monthly_spend_usd": 250}, S3]})
+    assert not err, text
+    assert data["change"]["total_kg"] < 0
+    assert data["by_line"][0]["line"] == "eu-west-1 AmazonRDS"
+    assert [d["change_kg"] for d in data["by_line"] if d["line"].startswith("eu-west-3")] == [0.0]
+
+
 def test_regions_come_lowest_first_each_the_sum_of_its_lines():
     data, err, _ = call("compare_regions", {"lines": [RDS, S3], "regions": ["eu-west-1", "eu-west-3", "Stockholm"]})
     assert not err
@@ -147,6 +157,8 @@ def test_services_can_be_searched():
     ({"lines": [RDS] * 501}, "At most 500 lines"),
     ({}, "at least one line"),
     ({"calculator_csv": "hello\nworld\n"}, "not a Pricing Calculator export"),
+    ({"calculator_csv": "region,service,monthly_spend_usd\neu-west-1,AmazonRDS,\n"},  # a blank cell, read as NaN
+     "line 1: give monthly_spend_usd"),
     ({"lines": [CDN]}, "the model has no CloudFront coefficient"),
 ])
 def test_bad_input_is_a_tool_error_the_agent_can_read(args, message):
